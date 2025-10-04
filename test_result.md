@@ -100,4 +100,58 @@
 
 #====================================================================================================
 # Testing Data - Main Agent and testing sub agent both should log testing data below this section
+user_problem_statement: Build an Android Expo app to capture cloud images, detect playful characters/cloud regions, and animate interactions.
+backend:
+  - task: "/api/clouds/segment endpoint"
+    implemented: true
+    working: true
+    file: "/app/backend/server.py"
+    stuck_count: 0
+    priority: "high"
+    needs_retesting: false
+    status_history:
+      - working: true
+        agent: "main"
+        comment: "Implemented OpenCV-based segmentation; tested with synthetic image; returns polygons and boxes."
+  - task: "/api/clouds/save & list/get"
+    implemented: true
+    working: "NA"
+    file: "/app/backend/server.py"
+    stuck_count: 0
+    priority: "medium"
+    needs_retesting: true
+    status_history:
+      - working: "NA"
+        agent: "main"
+        comment: "Created persistence endpoints storing base64 image and polygons; not yet e2e tested."
+frontend:
+  - task: "Capture image, call segment API, render overlay and animated character"
+    implemented: true
+    working: "NA"
+    file: "/app/frontend/app/index.tsx"
+    stuck_count: 0
+    priority: "high"
+    needs_retesting: true
+    status_history:
+      - working: "NA"
+        agent: "main"
+        comment: "UI built with expo-image-picker, SVG overlay, Reanimated character; awaiting device test."
+metadata:
+  created_by: "main_agent"
+  version: "1.0"
+  test_sequence: 1
+  run_ui: false
+
+test_plan:
+  current_focus:
+    - "Backend /api/clouds/segment regression"
+    - "Backend /api/clouds/save/list/get basic checks"
+  stuck_tasks: []
+  test_all: false
+  test_priority: "high_first"
+
+agent_communication:
+  - agent: "main"
+    message: "Backend segmentation implemented and verified with curl. Frontend built; ask user before running automated UI tests."
+
 #====================================================================================================
