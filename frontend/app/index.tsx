@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Alert, Dimensions, Platform, SafeAreaView, StyleSheet, Text, TouchableOpacity, View, Image as RNImage } from "react-native";
 import * as ImagePicker from "expo-image-picker";
+import { manipulateAsync, SaveFormat } from "expo-image-manipulator";
 import Svg, { Path, Circle, G } from "react-native-svg";
 import Animated, { useAnimatedStyle, useSharedValue, withRepeat, withTiming, Easing, cancelAnimation } from "react-native-reanimated";
 
@@ -30,7 +31,9 @@ export default function Index() {
   const containerWidth = useRef(0);
   const containerHeight = useRef(0);
 
-  const [renderSize, setRenderSize] = useState<{ w: number; h: number }>({ w: Dimensions.get("window").width - 32, h: (Dimensions.get("window").width - 32) * 0.75 });
+  const win = Dimensions.get("window");
+  const initialW = Math.min(win.width - 32, 420);
+  const [renderSize, setRenderSize] = useState<{ w: number; h: number }>({ w: initialW, h: Math.round(initialW * 1.6) }); // portrait aspect ~ 10:16
 
   const scale = useMemo(() => {
     if (!segments) return { sx: 1, sy: 1 };
@@ -61,42 +64,73 @@ export default function Index() {
     requestPermissions();
   }, [requestPermissions]);
 
+  const ensurePortrait = useCallback(async (asset: ImagePicker.ImagePickerAsset) => {
+    try {
+      const w = asset.width ?? 0;
+      const h = asset.height ?? 0;
+      // If landscape, rotate 90 degrees to portrait
+      if (w > h && asset.uri) {
+        const result = await manipulateAsync(
+          asset.uri,
+          [{ rotate: 90 }],
+          { compress: 0.8, format: SaveFormat.JPEG, base64: true }
+        );
+        return { uri: result.uri, base64: result.base64 ?? null, width: result.width, height: result.height };
+      }
+      // Otherwise, also normalize/compress and include base64 to ensure consistent orientation
+      if (asset.uri) {
+        const result = await manipulateAsync(
+          asset.uri,
+          [],
+          { compress: 0.8, format: SaveFormat.JPEG, base64: true }
+        );
+        return { uri: result.uri, base64: result.base64 ?? null, width: result.width, height: result.height };
+      }
+    } catch (e) {
+      // fallback to original
+      return { uri: asset.uri ?? null, base64: asset.base64 ?? null, width: asset.width ?? 0, height: asset.height ?? 0 };
+    }
+    return { uri: asset.uri ?? null, base64: asset.base64 ?? null, width: asset.width ?? 0, height: asset.height ?? 0 };
+  }, []);
+
   const pickFromLibrary = useCallback(async () => {
     setError(null);
     try {
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ImagePicker.MediaTypeOptions.Images,
-        quality: 0.8,
+        quality: 0.9,
         base64: true,
+        exif: true,
       });
       if (!result.canceled && result.assets?.length) {
-        const asset = result.assets[0];
-        setImageUri(asset.uri || null);
-        setImageBase64(asset.base64 || null);
+        const portrait = await ensurePortrait(result.assets[0]);
+        setImageUri(portrait.uri || null);
+        setImageBase64(portrait.base64 || null);
         setSegments(null);
       }
     } catch (e: any) {
       setError(e?.message || "Failed to pick image");
     }
-  }, []);
+  }, [ensurePortrait]);
 
   const takePhoto = useCallback(async () => {
     setError(null);
     try {
       const result = await ImagePicker.launchCameraAsync({
-        quality: 0.8,
+        quality: 0.9,
         base64: true,
+        exif: true,
       });
       if (!result.canceled && result.assets?.length) {
-        const asset = result.assets[0];
-        setImageUri(asset.uri || null);
-        setImageBase64(asset.base64 || null);
+        const portrait = await ensurePortrait(result.assets[0]);
+        setImageUri(portrait.uri || null);
+        setImageBase64(portrait.base64 || null);
         setSegments(null);
       }
     } catch (e: any) {
       setError(e?.message || "Failed to take photo");
     }
-  }, []);
+  }, [ensurePortrait]);
 
   const segment = useCallback(async () => {
     if (!imageBase64) return;
@@ -118,11 +152,11 @@ export default function Index() {
       }
       const json: SegmentResponse = await res.json();
       setSegments(json);
-      // Kick off animation bounds using returned width/height scaled to renderSize
-      const maxX = renderSize.w - 24;
-      const maxY = renderSize.h - 24;
-      animX.value = withRepeat(withTiming(Math.max(12, maxX), { duration: 2200, easing: Easing.inOut(Easing.quad) }), -1, true);
-      animY.value = withRepeat(withTiming(Math.max(12, maxY), { duration: 1600, easing: Easing.inOut(Easing.quad) }), -1, true);
+      // Character animation within portrait bounds
+      const maxX = Math.max(12, renderSize.w - 24);
+      const maxY = Math.max(12, renderSize.h - 24);
+      animX.value = withRepeat(withTiming(maxX, { duration: 2200, easing: Easing.inOut(Easing.quad) }), -1, true);
+      animY.value = withRepeat(withTiming(maxY, { duration: 1600, easing: Easing.inOut(Easing.quad) }), -1, true);
     } catch (e: any) {
       setError(e?.message || "Segmentation error");
     } finally {
@@ -160,14 +194,17 @@ export default function Index() {
           onLayout={(e) => {
             containerWidth.current = e.nativeEvent.layout.width;
             containerHeight.current = e.nativeEvent.layout.height;
-            setRenderSize({ w: e.nativeEvent.layout.width, h: e.nativeEvent.layout.height });
+            // Keep portrait aspect ~ 10:16 based on new width
+            const w = e.nativeEvent.layout.width;
+            const h = Math.round(w * 1.6);
+            setRenderSize({ w, h });
           }}
         >
           {imageUri ? (
-            <RNImage source={{ uri: imageUri }} style={StyleSheet.absoluteFillObject as any} resizeMode="contain" />
+            <RNImage source={{ uri: imageUri }} style={StyleSheet.absoluteFillObject as any} resizeMode="cover" />
           ) : (
             <View style={[StyleSheet.absoluteFill, styles.placeholder]}>
-              <Text style={styles.placeholderText}>Capture a sky photo to begin</Text>
+              <Text style={styles.placeholderText}>Capture a portrait sky photo to begin</Text>
             </View>
           )}
 
@@ -203,7 +240,7 @@ export default function Index() {
           ) : null}
         </View>
 
-        <Text style={styles.help}>Tip: Take a bright-sky photo for best results. Characters will bounce and play around detected clouds.</Text>
+        <Text style={styles.help}>Tip: Portrait photos give the best playground feel. Characters will bounce around detected clouds.</Text>
       </View>
     </SafeAreaView>
   );
