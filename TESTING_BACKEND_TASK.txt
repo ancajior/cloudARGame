@@ -1,0 +1,1 @@
+Test backend /api/clouds/segment with a generated image containing white blobs over blue background. Expect 200 and polygons/boxes in JSON.
