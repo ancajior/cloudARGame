@@ -113,17 +113,23 @@ backend:
       - working: true
         agent: "main"
         comment: "Implemented OpenCV-based segmentation; tested with synthetic image; returns polygons and boxes."
+      - working: true
+        agent: "testing"
+        comment: "Comprehensive regression testing completed. Generated synthetic 640x480 blue sky image with 5 white elliptical clouds. API returned 200 OK with valid JSON containing 5 polygons and 5 boxes. All polygon points are valid [[x,y]] arrays, all boxes are valid [x,y,w,h] format. Schema validation passed completely."
   - task: "/api/clouds/save & list/get"
     implemented: true
-    working: "NA"
+    working: true
     file: "/app/backend/server.py"
     stuck_count: 0
     priority: "medium"
-    needs_retesting: true
+    needs_retesting: false
     status_history:
       - working: "NA"
         agent: "main"
         comment: "Created persistence endpoints storing base64 image and polygons; not yet e2e tested."
+      - working: true
+        agent: "testing"
+        comment: "Full e2e testing completed successfully. POST /api/clouds/save returned 200 with valid CloudDoc (id, created_at, matching polygons). GET /api/clouds returned list with 1 document matching CloudDoc schema. GET /api/clouds/{id} returned 200 with correct document and matching ID. All persistence operations working correctly."
 frontend:
   - task: "Capture image, call segment API, render overlay and animated character"
     implemented: true
