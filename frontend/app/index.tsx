@@ -1,9 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Alert, Dimensions, Platform, SafeAreaView, StyleSheet, Text, TouchableOpacity, View, Image as RNImage, ScrollView } from "react-native";
 import * as ImagePicker from "expo-image-picker";
 import { manipulateAsync, SaveFormat } from "expo-image-manipulator";
 import Svg, { Path, G, Circle, Rect, Ellipse } from "react-native-svg";
 import Animated, { useAnimatedStyle, useSharedValue, withRepeat, withTiming, Easing, cancelAnimation } from "react-native-reanimated";
+import { GLView } from "expo-gl";
+import { Renderer } from "expo-three";
+import * as THREE from "three";
 
 const EXPO_PUBLIC_BACKEND_URL = process.env.EXPO_PUBLIC_BACKEND_URL;
 
@@ -131,6 +134,128 @@ const CharacterSprite: React.FC<{ c: Character; bounds: { w: number; h: number }
   )
 };
 
+// 3D Cloud scene overlay
+const Cloud3DOverlay: React.FC<{ visible: boolean; segments: SegmentResponse | null; stage: { x: number; y: number; w: number; h: number } }>
+= ({ visible, segments, stage }) => {
+  const rafRef = useRef<number | null>(null);
+  const rendererRef = useRef<Renderer | null>(null);
+  const sceneRef = useRef<THREE.Scene | null>(null);
+  const cameraRef = useRef<THREE.OrthographicCamera | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    };
+  }, []);
+
+  const onContextCreate = async (gl: any) => {
+    const { drawingBufferWidth: width, drawingBufferHeight: height } = gl;
+    const renderer = new Renderer({ gl });
+    renderer.setSize(width, height);
+    rendererRef.current = renderer;
+
+    const scene = new THREE.Scene();
+    scene.background = null;
+    sceneRef.current = scene;
+
+    // Orthographic camera matching stage space (0..w, 0..h) with Y-down mapping
+    const cam = new THREE.OrthographicCamera(0, stage.w, stage.h, 0, -1000, 1000);
+    cam.position.z = 10;
+    cameraRef.current = cam;
+
+    const ambient = new THREE.AmbientLight(0xffffff, 0.8);
+    scene.add(ambient);
+    const dir = new THREE.DirectionalLight(0xffffff, 0.6);
+    dir.position.set(0, -1, 1);
+    scene.add(dir);
+
+    // Build meshes from groups
+    buildMeshes();
+
+    const renderLoop = () => {
+      if (!rendererRef.current || !sceneRef.current || !cameraRef.current) return;
+      rendererRef.current.render(sceneRef.current, cameraRef.current);
+      gl.endFrameEXP();
+      rafRef.current = requestAnimationFrame(renderLoop);
+    };
+    renderLoop();
+  };
+
+  const clearScene = () => {
+    const scene = sceneRef.current; if (!scene) return;
+    // remove all meshes except lights
+    const toRemove: THREE.Object3D[] = [];
+    scene.traverse((obj) => {
+      if ((obj as any).isMesh) toRemove.push(obj);
+    });
+    toRemove.forEach(obj => scene.remove(obj));
+  };
+
+  const buildMeshes = () => {
+    if (!segments || !segments.groups || !sceneRef.current) return;
+    clearScene();
+    const scene = sceneRef.current;
+
+    const sx = stage.w / segments.width;
+    const sy = stage.h / segments.height;
+
+    segments.groups.forEach((g) => {
+      const [x, y, w, h] = g.box;
+      const cx = x * sx + (w * sx) / 2;
+      const cy = y * sy + (h * sy) / 2;
+      const color = new THREE.Color(g.color);
+
+      let mesh: THREE.Mesh | null = null;
+      if (g.meta?.type === "platform") {
+        const geom = new THREE.BoxGeometry(w * sx, Math.max(6, h * sy * 0.12), 20);
+        const mat = new THREE.MeshStandardMaterial({ color, transparent: true, opacity: 0.75, metalness: 0.1, roughness: 0.8 });
+        mesh = new THREE.Mesh(geom, mat);
+        mesh.position.set(cx, cy, 0);
+      } else if (g.meta?.type === "slide") {
+        const geom = new THREE.BoxGeometry(w * sx, Math.max(6, h * sy * 0.1), 15);
+        const mat = new THREE.MeshStandardMaterial({ color, transparent: true, opacity: 0.75 });
+        mesh = new THREE.Mesh(geom, mat);
+        mesh.position.set(cx, cy, 0);
+        const rad = (g.meta?.angle || 0) * Math.PI / 180;
+        mesh.rotation.z = -rad; // invert to match Y-down
+      } else if (g.meta?.type === "pillar") {
+        const radius = Math.max(6, Math.min(w * sx, h * sy) * 0.2);
+        const geom = new THREE.CylinderGeometry(radius, radius, Math.max(30, h * sy), 16);
+        const mat = new THREE.MeshStandardMaterial({ color, transparent: true, opacity: 0.8 });
+        mesh = new THREE.Mesh(geom, mat);
+        mesh.position.set(cx, cy, 0);
+      } else if (g.meta?.type === "hideout") {
+        const r = Math.min(w * sx, h * sy) * 0.5;
+        const geom = new THREE.SphereGeometry(Math.max(12, r), 20, 12, 0, Math.PI * 2, 0, Math.PI / 2);
+        const mat = new THREE.MeshStandardMaterial({ color, transparent: true, opacity: 0.65 });
+        mesh = new THREE.Mesh(geom, mat);
+        mesh.position.set(cx, cy, 0);
+      } else {
+        const geom = new THREE.SphereGeometry(Math.max(8, Math.min(w * sx, h * sy) * 0.25), 16, 12);
+        const mat = new THREE.MeshStandardMaterial({ color, transparent: true, opacity: 0.6 });
+        mesh = new THREE.Mesh(geom, mat);
+        mesh.position.set(cx, cy, 0);
+      }
+      if (mesh) scene.add(mesh);
+    });
+  };
+
+  // Rebuild meshes when segments or stage change
+  useEffect(() => {
+    if (!rendererRef.current) return;
+    buildMeshes();
+  }, [segments, stage.w, stage.h]);
+
+  if (!visible) return null as any;
+  return (
+    <GLView
+      style={{ position: 'absolute', left: stage.x, top: stage.y, width: stage.w, height: stage.h }}
+      onContextCreate={onContextCreate}
+      pointerEvents="none"
+    />
+  );
+};
+
 export default function Index() {
   const win = Dimensions.get("window");
   const [canvas, setCanvas] = useState<{ w: number; h: number }>({ w: win.width, h: win.height });
@@ -147,12 +272,12 @@ export default function Index() {
   const [showCharPanel, setShowCharPanel] = useState(false);
   const [showLibraryPanel, setShowLibraryPanel] = useState(false);
   const [showOutlines, setShowOutlines] = useState(true);
+  const [show3D, setShow3D] = useState(false);
 
   const [desiredCounts, setDesiredCounts] = useState<Record<Personality, number>>({ shy: 1, adventurous: 1, courageous: 1, ferocious: 0 });
   const [selectedTemplateIds, setSelectedTemplateIds] = useState<string[]>([]);
   const [library, setLibrary] = useState<CharacterConfig[]>([]);
 
-  // Map image to stage with contain scaling to keep overlays aligned
   const computeStage = useCallback((canvasW: number, canvasH: number, imgW?: number, imgH?: number) => {
     if (!imgW || !imgH) return { x: 0, y: 0, w: canvasW, h: canvasH };
     const s = Math.min(canvasW / imgW, canvasH / imgH);
@@ -162,6 +287,8 @@ export default function Index() {
     const y = Math.floor((canvasH - h) / 2);
     return { x, y, w, h };
   }, []);
+
+  const scale = useMemo(() => { if (!segments) return { sx: 1, sy: 1 }; return { sx: stage.w / (segments.width || 1), sy: stage.h / (segments.height || 1) } }, [stage, segments]);
 
   const requestPermissions = useCallback(async () => {
     if (Platform.OS !== "web") {
@@ -176,6 +303,46 @@ export default function Index() {
     try { const r = await fetch(`${EXPO_PUBLIC_BACKEND_URL}/api/characters`); if (r.ok) { const arr = await r.json(); setLibrary(arr) } } catch {}
   }, []);
   useEffect(() => { loadLibrary(); }, [loadLibrary]);
+
+  const seedLibrary = useCallback(async () => {
+    const presets: any[] = [
+      { name: "Sky Sprite", kind: "adventurous", default_size: 26, color: "#7DD3FC", parts: [
+        { type: "ellipse", props: { cx: 50, cy: 58, rx: 24, ry: 18, fill: "#7DD3FC" } },
+        { type: "circle", props: { cx: 40, cy: 45, r: 6, fill: "#fff" } },
+        { type: "circle", props: { cx: 60, cy: 45, r: 6, fill: "#fff" } },
+        { type: "path", props: { d: "M20 60 Q 50 30 80 60", stroke: "#A5F3FC", strokeWidth: 3, fill: "none" } },
+      ] },
+      { name: "Cloud Dragon", kind: "ferocious", default_size: 30, color: "#C4B5FD", parts: [
+        { type: "path", props: { d: "M20 60 C 30 40, 70 40, 80 60 C 70 80, 30 80, 20 60 Z", fill: "#C4B5FD" } },
+        { type: "circle", props: { cx: 35, cy: 55, r: 4, fill: "#fff" } },
+        { type: "circle", props: { cx: 65, cy: 55, r: 4, fill: "#fff" } },
+      ] },
+      { name: "Nimbus Guardian", kind: "courageous", default_size: 28, color: "#93C5FD", parts: [
+        { type: "rect", props: { x: 28, y: 36, width: 44, height: 36, rx: 12, ry: 12, fill: "#93C5FD" } },
+        { type: "path", props: { d: "M28 54 L72 54", stroke: "#BFDBFE", strokeWidth: 3, fill: "none" } },
+        { type: "circle", props: { cx: 44, cy: 46, r: 4, fill: "#fff" } },
+        { type: "circle", props: { cx: 56, cy: 46, r: 4, fill: "#fff" } },
+      ] },
+      { name: "Cumulus Friend", kind: "shy", default_size: 22, color: "#FDE68A", parts: [
+        { type: "ellipse", props: { cx: 50, cy: 55, rx: 22, ry: 16, fill: "#FDE68A" } },
+        { type: "circle", props: { cx: 45, cy: 52, r: 3, fill: "#fff" } },
+        { type: "circle", props: { cx: 55, cy: 52, r: 3, fill: "#fff" } },
+      ] },
+      { name: "Princess", kind: "shy", default_size: 24, color: "#F9A8D4", parts: [
+        { type: "ellipse", props: { cx: 50, cy: 60, rx: 18, ry: 14, fill: "#F9A8D4" } },
+        { type: "path", props: { d: "M40 48 L50 34 L60 48 Z", fill: "#FDE047" } },
+        { type: "circle", props: { cx: 46, cy: 56, r: 3, fill: "#fff" } },
+        { type: "circle", props: { cx: 54, cy: 56, r: 3, fill: "#fff" } },
+      ] },
+    ];
+    try {
+      for (const p of presets) {
+        await fetch(`${EXPO_PUBLIC_BACKEND_URL}/api/characters`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(p) });
+      }
+      await loadLibrary();
+      Alert.alert("Library seeded", "Added magical sky creatures including a Princess.");
+    } catch (e: any) { Alert.alert("Seed failed", e?.message || "Unable to seed library.") }
+  }, [loadLibrary]);
 
   const ensurePortrait = useCallback(async (asset: ImagePicker.ImagePickerAsset) => {
     try {
@@ -240,17 +407,13 @@ export default function Index() {
     if (kind === "adventurous") { const slide = groups.find(g => g.meta?.type === "slide"); if (slide) return slide; const platform = groups.find(g => g.meta?.type === "platform"); if (platform) return platform }
     if (kind === "shy") { const hideout = groups.find(g => g.meta?.type === "hideout"); if (hideout) return hideout }
     if (kind === "courageous") { return groups[Math.floor(groups.length / 2)] || groups[0] }
-    if (kind === "ferocious") { const sorted = [...groups].sort((a,b) => (a.box[2]*a.box[3]) < (b.box[2]*b.box[3]) ? 1 : -1); return sorted[0] }
+    if (kind === "ferocious") { const sorted = [...groups].sort((a,b) => (a.box[2]*a.box[3]) < (b.box[2]*b[3]) ? 1 : -1); return sorted[0] }
     return groups[0];
   }
 
   function spawnCharacters(seg: SegmentResponse, counts: Record<Personality, number>, templateIds: string[], st: { x: number; y: number; w: number; h: number }) {
     const sx = st.w / seg.width; const sy = st.h / seg.height;
-    const scaledBoxes = (seg.boxes || []).map(b => [b[0], b[1], b[2], b[3]]); // keep in image coords; scale later when used
-
     const groups = (seg.groups || []).map(g => ({ ...g }));
-
-    const randomBox = () => pick(scaledBoxes, scaledBoxes[0] || [seg.width*0.3, seg.height*0.3, 80, 40]);
 
     const ferociousSpawns: { x: number; y: number }[] = [];
 
@@ -267,10 +430,9 @@ export default function Index() {
         } else {
           spawnImg = { x: g.box[0] + g.box[2]/2, y: g.box[1] + g.box[3]/2 };
         }
-      } else { imgBox = randomBox(); const c = centerOfBox(imgBox); spawnImg = { x: c.x, y: c.y } }
+      }
 
       const size = sizeFromBox(kind, imgBox, st, seg);
-      // convert to stage coords
       const spawnStage = { x: spawnImg.x * sx, y: spawnImg.y * sy };
       const c: Character = { id: `${kind}-${Date.now()}-${idx}`, kind, color: colorMap[kind], size, startX: clamp(spawnStage.x - size/2, 6, st.w - size - 6), startY: clamp(spawnStage.y - size/2, 6, st.h - size - 6), layer: kind === "shy" ? "behind" : "front", attractor: null, avoid: null, hopA: null, hopB: null, rail, spriteId: null };
       if (kind === "adventurous" && g && g.meta?.rail) { c.hopA = { x: c.startX, y: c.startY }; c.hopB = { x: clamp(g.meta.rail.p2[0]*sx - size/2, 6, st.w - size - 6), y: clamp(g.meta.rail.p2[1]*sy - size/2, 6, st.h - size - 6) } }
@@ -287,6 +449,16 @@ export default function Index() {
     const primaryFoe = ferociousSpawns[0] || null;
     list.forEach((c) => { if (c.kind === "courageous" && primaryFoe) c.attractor = { x: primaryFoe.x, y: primaryFoe.y }; if (c.kind === "shy" && primaryFoe) c.avoid = { x: primaryFoe.x, y: primaryFoe.y } });
 
+    // Princess in tower (pillar)
+    const tower = (seg.groups || []).find(g => g.meta?.type === 'pillar');
+    if (tower) {
+      const sx2 = st.w / seg.width, sy2 = st.h / seg.height;
+      const topCenter = { x: (tower.box[0] + tower.box[2]/2) * sx2, y: (tower.box[1]) * sy2 };
+      const size = sizeFromBox('shy', tower.box, st, seg);
+      const princess: Character = { id: `princess-${Date.now()}`, kind: 'shy', color: '#F9A8D4', size, startX: clamp(topCenter.x - size/2, 6, st.w - size - 6), startY: clamp(topCenter.y - size, 6, st.h - size - 6), layer: 'front', name: 'Princess', spriteId: (library.find(L => L.name === 'Princess')?.id || null), attractor: null, avoid: null, hopA: null, hopB: null, rail: null };
+      list.push(princess);
+    }
+
     setCharacters(list);
   }
 
@@ -295,7 +467,6 @@ export default function Index() {
   return (
     <SafeAreaView style={styles.safe}>
       <View style={styles.container}>
-        {/* Top controls */}
         <View style={styles.row}>
           <TouchableOpacity style={styles.button} onPress={takePhoto}><Text style={styles.buttonText}>Take</Text></TouchableOpacity>
           <TouchableOpacity style={styles.button} onPress={pickFromLibrary}><Text style={styles.buttonText}>Pick</Text></TouchableOpacity>
@@ -303,6 +474,7 @@ export default function Index() {
           <TouchableOpacity style={styles.button} onPress={() => { setShowCloudPanel(v => !v); setShowOutlines(true); }}><Text style={styles.buttonText}>Clouds</Text></TouchableOpacity>
           <TouchableOpacity style={styles.button} onPress={() => setShowCharPanel(v => !v)}><Text style={styles.buttonText}>Characters</Text></TouchableOpacity>
           <TouchableOpacity style={styles.button} onPress={() => setShowLibraryPanel(v => !v)}><Text style={styles.buttonText}>Library</Text></TouchableOpacity>
+          <TouchableOpacity style={styles.button} onPress={() => setShow3D(v => !v)}><Text style={styles.buttonText}>{show3D ? "3D On" : "3D Off"}</Text></TouchableOpacity>
           <TouchableOpacity style={styles.button} onPress={() => setShowOutlines(v => !v)}><Text style={styles.buttonText}>{showOutlines ? "Outlines On" : "Outlines Off"}</Text></TouchableOpacity>
         </View>
 
@@ -358,7 +530,10 @@ export default function Index() {
 
         {showLibraryPanel ? (
           <View style={styles.panelBox}>
-            <Text style={styles.panelTitle}>Character Library</Text>
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+              <Text style={styles.panelTitle}>Character Library</Text>
+              <TouchableOpacity style={styles.button} onPress={seedLibrary}><Text style={styles.buttonText}>Seed</Text></TouchableOpacity>
+            </View>
             <ScrollView horizontal showsHorizontalScrollIndicator={false}>
               {library.map(cfg => (
                 <View key={cfg.id} style={[styles.card, { alignItems: 'center' }]}>
@@ -371,7 +546,6 @@ export default function Index() {
           </View>
         ) : null}
 
-        {/* Full-screen canvas */}
         <View style={styles.canvas} onLayout={(e) => { const cw = e.nativeEvent.layout.width, ch = e.nativeEvent.layout.height; setCanvas({ w: cw, h: ch }); const st = computeStage(cw, ch, segments?.width, segments?.height); setStage(st); }}>
           {imageUri ? (
             <RNImage source={{ uri: imageUri }} style={{ position: 'absolute', left: stage.x, top: stage.y, width: stage.w, height: stage.h }} resizeMode="stretch" />
@@ -381,14 +555,15 @@ export default function Index() {
             </View>
           )}
 
-          {/* Stage overlay container */}
-          <View style={{ position: 'absolute', left: stage.x, top: stage.y, width: stage.w, height: stage.h }} pointerEvents="none">
-            {/* Behind characters */}
-            {characters.filter(c => c.layer === "behind").map((c) => (
-              <CharacterSprite key={c.id} c={c} bounds={{ w: stage.w, h: stage.h }} cfg={cfgFor(c)} />
-            ))}
+          {/* 3D Overlay */}
+          {show3D && segments ? (
+            <Cloud3DOverlay visible={true} segments={segments} stage={stage} />
+          ) : null}
 
-            {/* Group/polygon outlines with rails */}
+          {/* Stage overlay container (2D) */}
+          <View style={{ position: 'absolute', left: stage.x, top: stage.y, width: stage.w, height: stage.h }} pointerEvents="none">
+            {characters.filter(c => c.layer === "behind").map((c) => (<CharacterSprite key={c.id} c={c} bounds={{ w: stage.w, h: stage.h }} cfg={cfgFor(c)} />))}
+
             {showOutlines && segments?.groups && segments.groups.length > 0 ? (
               <Svg width={stage.w} height={stage.h} viewBox={`0 0 ${segments.width} ${segments.height}`}>
                 {segments.groups.map((g) => {
@@ -397,9 +572,7 @@ export default function Index() {
                   return (
                     <G key={`g-${g.id}`}>
                       <Path d={d} stroke={g.color} strokeWidth={3} fill={g.color + '22'} />
-                      {rail ? (
-                        <Path d={`M ${rail.p1[0]} ${rail.p1[1]} L ${rail.p2[0]} ${rail.p2[1]}`} stroke={g.color} strokeDasharray="6 4" strokeWidth={3} />
-                      ) : null}
+                      {rail ? (<Path d={`M ${rail.p1[0]} ${rail.p1[1]} L ${rail.p2[0]} ${rail.p2[1]}`} stroke={g.color} strokeDasharray="6 4" strokeWidth={3} />) : null}
                     </G>
                   );
                 })}
@@ -413,10 +586,7 @@ export default function Index() {
               </Svg>
             ) : null}
 
-            {/* Front characters */}
-            {characters.filter(c => c.layer === "front").map((c) => (
-              <CharacterSprite key={c.id} c={c} bounds={{ w: stage.w, h: stage.h }} cfg={cfgFor(c)} />
-            ))}
+            {characters.filter(c => c.layer === "front").map((c) => (<CharacterSprite key={c.id} c={c} bounds={{ w: stage.w, h: stage.h }} cfg={cfgFor(c)} />))}
           </View>
 
           {loading ? (<View style={styles.loadingOverlay}><ActivityIndicator size="large" color="#fff" /></View>) : null}
