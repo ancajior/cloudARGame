@@ -18,6 +18,12 @@ try:
 except Exception:  # pragma: no cover - handled at runtime
     cv2 = None  # fallback; we'll validate in endpoint
 
+# DBSCAN for clustering
+try:
+    from sklearn.cluster import DBSCAN  # type: ignore
+except Exception:
+    DBSCAN = None
+
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
@@ -154,7 +160,7 @@ def _segment_clouds(img_bgr, min_area: int = 1200):
     areas = [areas[i] for i in boxes_sorted_idx]
     aspects = [aspects[i] for i in boxes_sorted_idx]
 
-    groups = _group_clouds(w, h, centers, areas, aspects, polygons, boxes)
+    groups = _group_clouds_dbscan(w, h, centers, areas, aspects, polygons, boxes)
 
     return {
         "width": int(w),
@@ -165,79 +171,84 @@ def _segment_clouds(img_bgr, min_area: int = 1200):
     }
 
 
-def _group_clouds(img_w: int, img_h: int, centers, areas, aspects, polygons, boxes) -> List[Dict]:
-    # Graph-based grouping by proximity and shape similarity
+def _group_clouds_dbscan(img_w: int, img_h: int, centers, areas, aspects, polygons, boxes) -> List[Dict]:
+    """Group clouds using DBSCAN over standardized features.
+    Features: [cx_norm, cy_norm, log_area_norm, aspect_norm]
+    Proximity dominates via feature weighting; min_samples=1 to avoid noise label.
+    """
     n = len(boxes)
     if n == 0:
         return []
-    diag = float(np.hypot(img_w, img_h))
-    dist_thresh = 0.18 * diag  # proximity threshold
+    if DBSCAN is None:
+        # Fallback: single group containing all
+        return [
+            Group(
+                id=0,
+                color="#60A5FA",
+                layer=0,
+                polygon=Polygon(points=[[0, 0], [img_w, 0], [img_w, img_h], [0, img_h]]),
+                box=[0, 0, img_w, img_h],
+                members=list(range(n)),
+            ).model_dump()
+        ]
 
-    # shape similarity thresholds
-    def shape_sim(i, j):
-        a_ratio = max(areas[i], areas[j]) / max(1e-6, min(areas[i], areas[j]))
-        aspect_diff = abs(aspects[i] - aspects[j])
-        return (a_ratio < 8.0) and (aspect_diff < 1.2)
+    # Build feature matrix
+    cx = np.array([c[0] / float(img_w) for c in centers])
+    cy = np.array([c[1] / float(img_h) for c in centers])
+    area_arr = np.array(areas)
+    loga = np.log(area_arr + 1.0)
+    # normalize aspect by clipping extremes then scaling
+    aspect_arr = np.array(aspects)
+    aspect_arr = np.clip(aspect_arr, 0.2, 5.0)
 
-    # union-find
-    parent = list(range(n))
+    # standardize each feature (z-score) to equalize scale
+    def z(v: np.ndarray):
+        mu = float(np.mean(v))
+        sd = float(np.std(v))
+        return (v - mu) / (sd + 1e-6)
 
-    def find(x):
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
+    fx = z(cx)
+    fy = z(cy)
+    floga = z(loga)
+    faspect = z(aspect_arr)
 
-    def union(x, y):
-        rx, ry = find(x), find(y)
-        if rx != ry:
-            parent[ry] = rx
+    # weight spatial more than shape
+    W = np.stack([
+        2.0 * fx,
+        2.0 * fy,
+        0.7 * floga,
+        0.7 * faspect,
+    ], axis=1)
 
-    # connect nodes based on criteria
-    for i in range(n):
-        cx1, cy1 = centers[i]
-        for j in range(i + 1, n):
-            cx2, cy2 = centers[j]
-            d = np.hypot(cx1 - cx2, cy1 - cy2)
-            if d < dist_thresh and shape_sim(i, j):
-                union(i, j)
+    # Tune eps empirically for z-scored space. Higher -> more merging
+    # With spatial weights 2.0, eps ~ 1.6 groups nearby clouds conservatively
+    clustering = DBSCAN(eps=1.6, min_samples=1).fit(W)
+    labels = clustering.labels_
 
-    # collect components
-    comp: Dict[int, List[int]] = {}
-    for i in range(n):
-        r = find(i)
-        comp.setdefault(r, []).append(i)
+    # Assemble groups by label
+    label_to_indices: Dict[int, List[int]] = {}
+    for idx, lab in enumerate(labels):
+        label_to_indices.setdefault(int(lab), []).append(idx)
 
-    # generate group polygons via convex hull on all member points
+    # Sort groups by average y (layering), generate convex hulls and group boxes
     palette = [
         "#60A5FA", "#F59E0B", "#10B981", "#F43F5E", "#8B5CF6",
         "#22D3EE", "#84CC16", "#FB7185", "#A78BFA", "#FBBF24",
     ]
 
     groups: List[Group] = []
-    comps = list(comp.values())
-
-    # sort groups by average y to assign layers (top clouds farther layer)
+    comps = list(label_to_indices.values())
     comps.sort(key=lambda idxs: float(np.mean([centers[k][1] for k in idxs])))
 
     for gi, idxs in enumerate(comps):
         all_pts = []
-        # bounding box of group
-        xs = []
-        ys = []
-        ws = []
-        hs = []
+        xs, ys, ws, hs = [], [], [], []
         for k in idxs:
-            # Recreate dense contour from polygon approx by treating vertices as points
             for p in polygons[k]["points"]:
                 all_pts.append([[p[0], p[1]]])
             x, y, bw, bh = boxes[k]
-            xs.append(x)
-            ys.append(y)
-            ws.append(bw)
-            hs.append(bh)
+            xs.append(x); ys.append(y); ws.append(bw); hs.append(bh)
         if len(all_pts) < 3:
-            # fallback: use member box rectangle
             x = int(np.min(xs)); y = int(np.min(ys))
             bw = int(np.max([x + w for x, w in zip(xs, ws)]) - x)
             bh = int(np.max([y + h for y, h in zip(ys, hs)]) - y)
@@ -247,14 +258,13 @@ def _group_clouds(img_w: int, img_h: int, centers, areas, aspects, polygons, box
             hull = cv2.convexHull(cnt)
             hull_pts = [[int(pt[0][0]), int(pt[0][1])] for pt in hull]
 
-        # group box
         gx = int(np.min([p[0] for p in hull_pts])); gy = int(np.min([p[1] for p in hull_pts]))
         gw = int(np.max([p[0] for p in hull_pts]) - gx); gh = int(np.max([p[1] for p in hull_pts]) - gy)
         color = palette[gi % len(palette)]
         group = Group(
             id=gi,
             color=color,
-            layer=gi,  # ascending layer index
+            layer=gi,
             polygon=Polygon(points=hull_pts),
             box=[gx, gy, gw, gh],
             members=idxs,
