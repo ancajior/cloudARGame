@@ -32,22 +32,49 @@ def log_test(test_name: str, success: bool, message: str = "", details: Dict = N
     if details:
         print(f"   Details: {details}")
 
-def generate_synthetic_cloud_image() -> str:
-    """Generate a synthetic blue sky image with white ellipses (clouds) and return base64"""
+def generate_synthetic_cloud_image(scenario: str = "multiple_separate") -> str:
+    """Generate synthetic blue sky images with white ellipses for different test scenarios"""
     try:
         # Create a blue sky background (640x480)
         width, height = 640, 480
         img = Image.new('RGB', (width, height), color=(135, 206, 235))  # Sky blue
         draw = ImageDraw.Draw(img)
         
-        # Add some white elliptical clouds
-        clouds = [
-            (100, 80, 200, 120),   # (x1, y1, x2, y2)
-            (300, 60, 450, 110),
-            (500, 90, 600, 130),
-            (150, 200, 280, 250),
-            (400, 180, 520, 220)
-        ]
+        clouds = []
+        
+        if scenario == "multiple_separate":
+            # 5 white ellipses placed far apart (ensure at least 3 distinct spatial clusters)
+            clouds = [
+                (50, 50, 120, 90),      # Top-left cluster
+                (70, 70, 140, 110),     # Close to first (same cluster)
+                (300, 60, 400, 110),    # Top-center (separate cluster)
+                (500, 80, 580, 130),    # Top-right (separate cluster)
+                (150, 350, 250, 400),   # Bottom-left (separate cluster)
+            ]
+        elif scenario == "two_nearby_one_distant":
+            # 2 ellipses close together, 1 far away
+            clouds = [
+                (100, 100, 180, 140),   # Close pair
+                (120, 120, 200, 160),   # Close to first
+                (500, 300, 580, 340),   # Far away
+            ]
+        elif scenario == "shape_variance":
+            # One elongated ellipse (aspect ~3:1) near a round one
+            clouds = [
+                (100, 100, 300, 130),   # Elongated (3:1 aspect ratio)
+                (150, 200, 200, 250),   # Round (1:1 aspect ratio) - nearby
+            ]
+        elif scenario == "edge_cases_tiny":
+            # Tiny specks that should be filtered out + normal clouds
+            clouds = [
+                (100, 100, 200, 150),   # Normal cloud
+                (300, 200, 400, 250),   # Normal cloud
+                (500, 300, 502, 302),   # Tiny speck (should be filtered)
+                (510, 310, 512, 312),   # Another tiny speck
+            ]
+        elif scenario == "no_clouds":
+            # Plain blue image with no clouds
+            clouds = []
         
         for cloud in clouds:
             draw.ellipse(cloud, fill=(255, 255, 255))  # White clouds
@@ -60,11 +87,11 @@ def generate_synthetic_cloud_image() -> str:
         # Encode to base64 (no data URL prefix as specified)
         img_base64 = base64.b64encode(img_bytes).decode('utf-8')
         
-        log_test("Generate Synthetic Image", True, f"Created {width}x{height} image with {len(clouds)} clouds")
+        log_test(f"Generate {scenario} Image", True, f"Created {width}x{height} image with {len(clouds)} clouds")
         return img_base64
         
     except Exception as e:
-        log_test("Generate Synthetic Image", False, f"Failed to generate image: {str(e)}")
+        log_test(f"Generate {scenario} Image", False, f"Failed to generate image: {str(e)}")
         return ""
 
 def test_segment_endpoint(image_base64: str) -> Dict[str, Any]:
