@@ -127,31 +127,27 @@ def _decode_base64_image_to_bgr(image_base64: str):
     return img
 
 
+# ------------------ SEGMENTATION & GROUPING ------------------
+
 def _segment_clouds(img_bgr, min_area: int = 1200, sensitivity: str = "normal"):
-    # Convert to grayscale and threshold using Otsu; clouds ~ bright regions
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
-    # threshold to get bright clouds
     _, thresh = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
 
-    # post-process: open to remove noise
     kernel = np.ones((3, 3), np.uint8)
     opened = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, kernel, iterations=1)
 
-    # Find contours
     contours, _ = cv2.findContours(opened, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
     h, w = opened.shape[:2]
     polygons = []
     boxes = []
 
-    # collect features for grouping
     centers = []
     areas = []
     aspects = []
     perimeters = []
 
-    # Sensitivity affects min area pre-filter
     if sensitivity == "tiny":
         min_area = max(30, int(min_area * 0.2))
     elif sensitivity == "aggressive":
@@ -161,7 +157,6 @@ def _segment_clouds(img_bgr, min_area: int = 1200, sensitivity: str = "normal"):
         area = cv2.contourArea(cnt)
         if area < max(30, min_area):
             continue
-        # Approximate polygon
         peri = cv2.arcLength(cnt, True)
         epsilon = 0.01 * peri
         approx = cv2.approxPolyDP(cnt, epsilon, True)
@@ -175,7 +170,6 @@ def _segment_clouds(img_bgr, min_area: int = 1200, sensitivity: str = "normal"):
         aspects.append(bw / max(1.0, float(bh)))
         perimeters.append(max(1.0, float(peri)))
 
-    # Sort by area (desc) for consistency
     boxes_sorted_idx = list(range(len(boxes)))
     boxes_sorted_idx.sort(key=lambda i: boxes[i][2] * boxes[i][3], reverse=True)
     boxes = [boxes[i] for i in boxes_sorted_idx]
@@ -195,6 +189,8 @@ def _segment_clouds(img_bgr, min_area: int = 1200, sensitivity: str = "normal"):
         "groups": groups,
     }
 
+
+# ------------------ SHAPE ANALYSIS ------------------
 
 def _pca_orientation(points: np.ndarray) -> float:
     pts = points.astype(np.float32)
@@ -240,6 +236,108 @@ def _shape_metrics(hull_pts: List[List[int]], members_idx: List[int], boxes: Lis
     }
 
 
+# ------------------ REAL OBJECT TEMPLATE MATCHING ------------------
+
+def _template_library() -> Dict[str, np.ndarray]:
+    """Return a library of simple 2D silhouettes in [0,1] x [0,1] space.
+    Each template is an Nx2 array (float) forming a closed polygon.
+    """
+    def rect(rx=0.2, ry=0.2, rw=0.6, rh=0.6):
+        x, y, w, h = rx, ry, rw, rh
+        return np.array([[x,y],[x+w,y],[x+w,y+h],[x,y+h]], dtype=np.float32)
+    def circle(cx=0.5, cy=0.5, r=0.45, n=32):
+        t = np.linspace(0, 2*np.pi, n, endpoint=False)
+        return np.stack([cx + r*np.cos(t), cy + r*np.sin(t)], axis=1).astype(np.float32)
+    def triangle():
+        return np.array([[0.5,0.1],[0.2,0.8],[0.8,0.8]], dtype=np.float32)
+    def u_shape():
+        return np.array([[0.2,0.2],[0.2,0.8],[0.8,0.8],[0.8,0.2],[0.6,0.2],[0.6,0.6],[0.4,0.6],[0.4,0.2]], dtype=np.float32)
+    def t_shape():
+        return np.array([[0.2,0.2],[0.8,0.2],[0.8,0.35],[0.6,0.35],[0.6,0.8],[0.4,0.8],[0.4,0.35],[0.2,0.35]], dtype=np.float32)
+    def l_shape():
+        return np.array([[0.2,0.2],[0.5,0.2],[0.5,0.6],[0.8,0.6],[0.8,0.8],[0.2,0.8]], dtype=np.float32)
+    def star(n=5):
+        t = np.linspace(0, 2*np.pi, n*2, endpoint=False)
+        r = np.array([0.45 if i%2==0 else 0.18 for i in range(n*2)])
+        pts = np.stack([0.5 + r*np.cos(t), 0.5 + r*np.sin(t)], axis=1)
+        return pts.astype(np.float32)
+
+    templates = {
+        "pot": u_shape(),
+        "pan": rect(0.25,0.4,0.5,0.3),
+        "hammer": t_shape(),
+        "wrench": l_shape(),
+        "bottle": rect(0.4,0.2,0.2,0.6),
+        "cup": rect(0.35,0.4,0.3,0.3),
+        "teapot": rect(0.3,0.3,0.4,0.4),
+        "spoon": rect(0.45,0.2,0.1,0.6),
+        "fork": rect(0.47,0.2,0.06,0.6),
+        "knife": rect(0.46,0.2,0.08,0.6),
+        "umbrella": triangle(),
+        "hat": triangle(),
+        "boot": l_shape(),
+        "fish": circle(0.45,0.5,0.25,20),
+        "bird": triangle(),
+        "plane": triangle(),
+        "car": rect(0.25,0.4,0.5,0.25),
+        "house": np.array([[0.2,0.5],[0.5,0.2],[0.8,0.5],[0.8,0.85],[0.2,0.85]], dtype=np.float32),
+        "tree": triangle(),
+        "heart": np.array([[0.5,0.2],[0.7,0.35],[0.8,0.5],[0.5,0.85],[0.2,0.5],[0.3,0.35]], dtype=np.float32),
+        "star": star(),
+        "circle": circle(),
+        "rect": rect(),
+    }
+    return templates
+
+
+def _contour_from_points(pts: np.ndarray) -> np.ndarray:
+    pts = pts.reshape(-1,1,2).astype(np.float32)
+    return pts
+
+
+def _match_real_object(hull_pts: List[List[int]], angle_deg: float, bbox: List[int]) -> Dict[str, Any]:
+    """Return best matching real object template with trace points.
+    Uses cv2.matchShapes on Hu moments; lower score is better.
+    """
+    templates = _template_library()
+    gx, gy, gw, gh = bbox
+
+    # prepare group contour normalized
+    group_cnt = _contour_from_points(np.array(hull_pts, dtype=np.float32))
+
+    best_label = None
+    best_score = 1e9
+    best_trace = None
+
+    ang = -angle_deg  # screen Y-down correction
+    ca, sa = np.cos(np.radians(ang)), np.sin(np.radians(ang))
+
+    for label, tpts in templates.items():
+        # center around (0.5,0.5), rotate, scale to bbox, translate
+        t = tpts - 0.5
+        rot = np.stack([t[:,0]*ca - t[:,1]*sa, t[:,0]*sa + t[:,1]*ca], axis=1)
+        scaled = np.stack([gx + (rot[:,0] + 0.5) * gw, gy + (rot[:,1] + 0.5) * gh], axis=1)
+        tc = _contour_from_points(scaled)
+        try:
+            score = cv2.matchShapes(group_cnt, tc, cv2.CONTOURS_MATCH_I1, 0.0)
+        except Exception:
+            score = 1e9
+        if score < best_score:
+            best_score = float(score)
+            best_label = label
+            best_trace = scaled.astype(int).tolist()
+
+    # Thresholding: accept only if reasonably close
+    accepted = best_score < 0.65
+    return {
+        "object_label": best_label if accepted else None,
+        "match_score": best_score,
+        "trace_points": best_trace if accepted else None,
+    }
+
+
+# ------------------ CLASSIFICATION ------------------
+
 def _classify_group(img_w: int, img_h: int, hull_pts: List[List[int]], members_idx: List[int], boxes: List[List[int]], areas: List[float], aspects: List[float], perimeters: List[float]) -> Dict[str, Any]:
     m = _shape_metrics(hull_pts, members_idx, boxes, areas, perimeters)
     gx, gy, gw, gh = m["bbox"]
@@ -255,49 +353,50 @@ def _classify_group(img_w: int, img_h: int, hull_pts: List[List[int]], members_i
         y_span = (max(ys) - min(ys)) / max(1.0, gh)
         if aspect < 0.8 and y_span > 0.6 and x_var < 0.15:
             rail = {"p1": [gx + gw * 0.5, gy + gh - 4], "p2": [gx + gw * 0.5, gy + 4]}
-            return {"type": "ladder", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": rail}
+            meta = {"type": "ladder", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": rail}
+            # attach real object guess
+            guess = _match_real_object(hull_pts, m["angle"], [gx, gy, gw, gh])
+            meta.update(guess)
+            return meta
 
     if aspect >= 2.6 and angle_abs <= 12 and m["solidity"] >= 0.62:
         rail = {"p1": [gx + 4, gy + gh * 0.5], "p2": [gx + gw - 4, gy + gh * 0.5]}
-        return {"type": "platform", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": rail}
-
-    if aspect >= 1.8 and 12 < angle_abs <= 60:
+        meta = {"type": "platform", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": rail}
+    elif aspect >= 1.8 and 12 < angle_abs <= 60:
         rail = {"p1": [gx + 4, gy + 4], "p2": [gx + gw - 4, gy + gh - 4]}
         if m["angle"] < 0:
             rail = {"p1": [gx + gw - 4, gy + 4], "p2": [gx + 4, gy + gh - 4]}
-        return {"type": "slide", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": rail}
-
-    if aspect >= 3.2 and m["solidity"] < 0.6 and angle_abs <= 18:
+        meta = {"type": "slide", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": rail}
+    elif aspect >= 3.2 and m["solidity"] < 0.6 and angle_abs <= 18:
         rail = {"p1": [gx + 6, gy + gh * 0.5], "p2": [gx + gw - 6, gy + gh * 0.5]}
-        return {"type": "bridge", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": rail}
-
-    if aspect < 0.7 and gh > gw:
-        return {"type": "pillar", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": None}
-
-    if (gw * gh) >= (0.06 * img_w * img_h) and m["solidity"] >= 0.65 and aspect < 1.6:
-        return {"type": "hideout", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": None}
-
-    if len(members_idx) >= 4 and m["solidity"] < 0.7 and aspect < 1.2:
-        return {"type": "tree", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": None}
-
-    if 2.0 <= aspect < 4.0 and 0.55 <= m["solidity"] <= 0.85 and angle_abs <= 18:
-        return {"type": "ship", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": None}
-
-    if 1.4 <= m["eccentricity"] <= 3.2 and 1.2 <= m["compactness"] <= 3.5:
-        return {"type": "whale", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": None}
-
-    if len(members_idx) >= 5 and m["compactness"] >= 3.8:
-        return {"type": "castle", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": None}
-
-    if aspect < 1.0 and len(hull_pts) <= 6 and gh > gw:
-        return {"type": "mountain", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": None}
-
-    if aspect >= 2.0 and m["solidity"] < 0.5 and angle_abs <= 15:
+        meta = {"type": "bridge", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": rail}
+    elif aspect < 0.7 and gh > gw:
+        meta = {"type": "pillar", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": None}
+    elif (gw * gh) >= (0.06 * img_w * img_h) and m["solidity"] >= 0.65 and aspect < 1.6:
+        meta = {"type": "hideout", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": None}
+    elif len(members_idx) >= 4 and m["solidity"] < 0.7 and aspect < 1.2:
+        meta = {"type": "tree", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": None}
+    elif 2.0 <= aspect < 4.0 and 0.55 <= m["solidity"] <= 0.85 and angle_abs <= 18:
+        meta = {"type": "ship", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": None}
+    elif 1.4 <= m["eccentricity"] <= 3.2 and 1.2 <= m["compactness"] <= 3.5:
+        meta = {"type": "whale", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": None}
+    elif len(members_idx) >= 5 and m["compactness"] >= 3.8:
+        meta = {"type": "castle", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": None}
+    elif aspect < 1.0 and len(hull_pts) <= 6 and gh > gw:
+        meta = {"type": "mountain", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": None}
+    elif aspect >= 2.0 and m["solidity"] < 0.5 and angle_abs <= 15:
         rail = {"p1": [gx + 6, gy + gh * 0.5], "p2": [gx + gw - 6, gy + gh * 0.5]}
-        return {"type": "river", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": rail}
+        meta = {"type": "river", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": rail}
+    else:
+        meta = {"type": "blob", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": None}
 
-    return {"type": "blob", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": None}
+    # Attach real object best-guess & trace
+    guess = _match_real_object(hull_pts, m["angle"], [gx, gy, gw, gh])
+    meta.update(guess)
+    return meta
 
+
+# ------------------ DBSCAN GROUPING ------------------
 
 def _dbscan_dynamic(labels_space: np.ndarray, max_groups: int = 50, sensitivity: str = "normal"):
     if DBSCAN is None:
@@ -339,7 +438,6 @@ def _group_clouds_dbscan_with_meta(img_w: int, img_h: int, centers, areas, aspec
     def z(v: np.ndarray):
         mu = float(np.mean(v)); sd = float(np.std(v)); return (v - mu) / (sd + 1e-6)
 
-    # Slightly higher spatial weight, minor tuning
     fx, fy, floga, faspect = 2.3 * z(cx), 2.3 * z(cy), 0.7 * z(loga), 0.7 * z(aspect_arr)
     W = np.stack([fx, fy, floga, faspect], axis=1)
 
@@ -405,7 +503,7 @@ def _group_clouds_dbscan_with_meta(img_w: int, img_h: int, centers, areas, aspec
     return [g.model_dump() for g in groups]
 
 
-# Routes
+# ------------------ ROUTES ------------------
 @api_router.get("/")
 async def root():
     return {"message": "Hello World"}
