@@ -32,7 +32,6 @@ interface Character {
 
 interface CharacterTemplate { id: string; name: string; kind: Personality; color: string; size?: number }
 
-// Character library types (from backend)
 interface CharacterPart { type: "circle" | "ellipse" | "rect" | "path"; props: Record<string, any> }
 interface CharacterConfig { id: string; name: string; kind: string; default_size: number; color: string; parts: CharacterPart[]; created_at: string }
 
@@ -64,9 +63,7 @@ function centerOfBox(b: number[]) { const [x, y, w, h] = b; return { x: x + w / 
 function topOfBox(b: number[]) { const [x, y, w] = b; return { x: x + w / 2, y: y } }
 const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
 
-// Render library-based creature parts inside a 100x100 viewBox scaled to size
-const CreatureSvg: React.FC<{ cfg?: CharacterConfig | null; size: number; fallbackColor: string }>
-= ({ cfg, size, fallbackColor }) => {
+const CreatureSvg: React.FC<{ cfg?: CharacterConfig | null; size: number; fallbackColor: string }> = ({ cfg, size, fallbackColor }) => {
   if (!cfg || !cfg.parts || cfg.parts.length === 0) {
     return (
       <Svg width={size} height={size} viewBox="0 0 100 100">
@@ -89,16 +86,13 @@ const CreatureSvg: React.FC<{ cfg?: CharacterConfig | null; size: number; fallba
   );
 };
 
-// Character sprite with behaviors including rail-based motion
-const CharacterSprite: React.FC<{ c: Character; bounds: { w: number; h: number }; cfg?: CharacterConfig | null }>
-= ({ c, bounds, cfg }) => {
+const CharacterSprite: React.FC<{ c: Character; bounds: { w: number; h: number }; cfg?: CharacterConfig | null }> = ({ c, bounds, cfg }) => {
   const x = useSharedValue(c.startX); const y = useSharedValue(c.startY); const scale = useSharedValue(1);
   useEffect(() => () => { cancelAnimation(x); cancelAnimation(y); cancelAnimation(scale); }, []);
   useEffect(() => {
-    const m = 12; const maxX = Math.max(m, bounds.w - c.size - m); const maxY = Math.max(m, bounds.h - c.size - m);
+    const m = 6; const maxX = Math.max(m, bounds.w - c.size - m); const maxY = Math.max(m, bounds.h - c.size - m);
 
     if (c.rail) {
-      // Move back and forth along rail
       const { p1, p2 } = c.rail;
       x.value = withRepeat(withTiming(clamp(p2.x, m, maxX), { duration: 2000, easing: Easing.inOut(Easing.quad) }), -1, true);
       y.value = withRepeat(withTiming(clamp(p2.y, m, maxY), { duration: 2000, easing: Easing.inOut(Easing.quad) }), -1, true);
@@ -139,7 +133,8 @@ const CharacterSprite: React.FC<{ c: Character; bounds: { w: number; h: number }
 
 export default function Index() {
   const win = Dimensions.get("window");
-  const [renderSize, setRenderSize] = useState<{ w: number; h: number }>({ w: win.width, h: win.height });
+  const [canvas, setCanvas] = useState<{ w: number; h: number }>({ w: win.width, h: win.height });
+  const [stage, setStage] = useState<{ x: number; y: number; w: number; h: number }>({ x: 0, y: 0, w: win.width, h: win.height });
 
   const [imageUri, setImageUri] = useState<string | null>(null);
   const [imageBase64, setImageBase64] = useState<string | null>(null);
@@ -148,7 +143,6 @@ export default function Index() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Panels and toggles
   const [showCloudPanel, setShowCloudPanel] = useState(false);
   const [showCharPanel, setShowCharPanel] = useState(false);
   const [showLibraryPanel, setShowLibraryPanel] = useState(false);
@@ -156,11 +150,18 @@ export default function Index() {
 
   const [desiredCounts, setDesiredCounts] = useState<Record<Personality, number>>({ shy: 1, adventurous: 1, courageous: 1, ferocious: 0 });
   const [selectedTemplateIds, setSelectedTemplateIds] = useState<string[]>([]);
-
-  // Character library
   const [library, setLibrary] = useState<CharacterConfig[]>([]);
 
-  const scale = useMemo(() => { if (!segments) return { sx: 1, sy: 1 }; return { sx: renderSize.w / segments.width, sy: renderSize.h / segments.height } }, [renderSize, segments]);
+  // Map image to stage with contain scaling to keep overlays aligned
+  const computeStage = useCallback((canvasW: number, canvasH: number, imgW?: number, imgH?: number) => {
+    if (!imgW || !imgH) return { x: 0, y: 0, w: canvasW, h: canvasH };
+    const s = Math.min(canvasW / imgW, canvasH / imgH);
+    const w = Math.max(1, Math.floor(imgW * s));
+    const h = Math.max(1, Math.floor(imgH * s));
+    const x = Math.floor((canvasW - w) / 2);
+    const y = Math.floor((canvasH - h) / 2);
+    return { x, y, w, h };
+  }, []);
 
   const requestPermissions = useCallback(async () => {
     if (Platform.OS !== "web") {
@@ -171,57 +172,18 @@ export default function Index() {
   }, []);
   useEffect(() => { requestPermissions(); }, [requestPermissions]);
 
-  // Load character library
   const loadLibrary = useCallback(async () => {
-    try {
-      const r = await fetch(`${EXPO_PUBLIC_BACKEND_URL}/api/characters`);
-      if (r.ok) { const arr = await r.json(); setLibrary(arr) }
-    } catch (e) { /* ignore for now */ }
+    try { const r = await fetch(`${EXPO_PUBLIC_BACKEND_URL}/api/characters`); if (r.ok) { const arr = await r.json(); setLibrary(arr) } } catch {}
   }, []);
   useEffect(() => { loadLibrary(); }, [loadLibrary]);
-
-  const seedLibrary = useCallback(async () => {
-    // Add a few whimsical sky-creature presets (normalized 100x100 coords)
-    const presets: Omit<CharacterConfig, "id" | "created_at">[] = [
-      { name: "Sky Sprite", kind: "adventurous", default_size: 26, color: "#7DD3FC", parts: [
-        { type: "ellipse", props: { cx: 50, cy: 58, rx: 24, ry: 18, fill: "#7DD3FC" } },
-        { type: "circle", props: { cx: 40, cy: 45, r: 6, fill: "#fff" } },
-        { type: "circle", props: { cx: 60, cy: 45, r: 6, fill: "#fff" } },
-        { type: "path", props: { d: "M20 60 Q 50 30 80 60", stroke: "#A5F3FC", strokeWidth: 3, fill: "none" } },
-      ] },
-      { name: "Cloud Dragon", kind: "ferocious", default_size: 30, color: "#C4B5FD", parts: [
-        { type: "path", props: { d: "M20 60 C 30 40, 70 40, 80 60 C 70 80, 30 80, 20 60 Z", fill: "#C4B5FD" } },
-        { type: "circle", props: { cx: 35, cy: 55, r: 4, fill: "#fff" } },
-        { type: "circle", props: { cx: 65, cy: 55, r: 4, fill: "#fff" } },
-      ] },
-      { name: "Nimbus Guardian", kind: "courageous", default_size: 28, color: "#93C5FD", parts: [
-        { type: "rect", props: { x: 28, y: 36, width: 44, height: 36, rx: 12, ry: 12, fill: "#93C5FD" } },
-        { type: "path", props: { d: "M28 54 L72 54", stroke: "#BFDBFE", strokeWidth: 3, fill: "none" } },
-        { type: "circle", props: { cx: 44, cy: 46, r: 4, fill: "#fff" } },
-        { type: "circle", props: { cx: 56, cy: 46, r: 4, fill: "#fff" } },
-      ] },
-      { name: "Cumulus Friend", kind: "shy", default_size: 22, color: "#FDE68A", parts: [
-        { type: "ellipse", props: { cx: 50, cy: 55, rx: 22, ry: 16, fill: "#FDE68A" } },
-        { type: "circle", props: { cx: 45, cy: 52, r: 3, fill: "#fff" } },
-        { type: "circle", props: { cx: 55, cy: 52, r: 3, fill: "#fff" } },
-      ] },
-    ];
-    try {
-      for (const p of presets) {
-        await fetch(`${EXPO_PUBLIC_BACKEND_URL}/api/characters`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(p) });
-      }
-      await loadLibrary();
-      Alert.alert("Library seeded", "Added a few magical sky creatures.");
-    } catch (e: any) { Alert.alert("Seed failed", e?.message || "Unable to seed library.") }
-  }, [loadLibrary]);
 
   const ensurePortrait = useCallback(async (asset: ImagePicker.ImagePickerAsset) => {
     try {
       const w = asset.width ?? 0; const h = asset.height ?? 0;
-      if (w > h && asset.uri) { const result = await manipulateAsync(asset.uri, [{ rotate: 90 }], { compress: 0.8, format: SaveFormat.JPEG, base64: true }); return { uri: result.uri, base64: result.base64 ?? null } }
-      if (asset.uri) { const result = await manipulateAsync(asset.uri, [], { compress: 0.8, format: SaveFormat.JPEG, base64: true }); return { uri: result.uri, base64: result.base64 ?? null } }
-    } catch (e) { return { uri: asset.uri ?? null, base64: asset.base64 ?? null } }
-    return { uri: asset.uri ?? null, base64: asset.base64 ?? null }
+      if (w > h && asset.uri) { const result = await manipulateAsync(asset.uri, [{ rotate: 90 }], { compress: 0.8, format: SaveFormat.JPEG, base64: true }); return { uri: result.uri, base64: result.base64 ?? null, w: result.width, h: result.height } }
+      if (asset.uri) { const result = await manipulateAsync(asset.uri, [], { compress: 0.8, format: SaveFormat.JPEG, base64: true }); return { uri: result.uri, base64: result.base64 ?? null, w: result.width, h: result.height } }
+    } catch (e) { return { uri: asset.uri ?? null, base64: asset.base64 ?? null, w: asset.width ?? 0, h: asset.height ?? 0 } }
+    return { uri: asset.uri ?? null, base64: asset.base64 ?? null, w: asset.width ?? 0, h: asset.height ?? 0 }
   }, []);
 
   const pickFromLibrary = useCallback(async () => {
@@ -232,9 +194,10 @@ export default function Index() {
         const portrait = await ensurePortrait(result.assets[0]);
         setImageUri(portrait.uri || null); setImageBase64(portrait.base64 || null); setSegments(null); setCharacters([]);
         setShowCloudPanel(false); setShowCharPanel(false); setShowLibraryPanel(false);
+        const st = computeStage(canvas.w, canvas.h, portrait.w, portrait.h); setStage(st);
       }
     } catch (e: any) { setError(e?.message || "Failed to pick image") }
-  }, [ensurePortrait]);
+  }, [ensurePortrait, canvas, computeStage]);
 
   const takePhoto = useCallback(async () => {
     setError(null);
@@ -244,9 +207,10 @@ export default function Index() {
         const portrait = await ensurePortrait(result.assets[0]);
         setImageUri(portrait.uri || null); setImageBase64(portrait.base64 || null); setSegments(null); setCharacters([]);
         setShowCloudPanel(false); setShowCharPanel(false); setShowLibraryPanel(false);
+        const st = computeStage(canvas.w, canvas.h, portrait.w, portrait.h); setStage(st);
       }
     } catch (e: any) { setError(e?.message || "Failed to take photo") }
-  }, [ensurePortrait]);
+  }, [ensurePortrait, canvas, computeStage]);
 
   const segment = useCallback(async () => {
     if (!imageBase64) return; if (!EXPO_PUBLIC_BACKEND_URL) { setError("Backend URL missing"); return }
@@ -255,77 +219,61 @@ export default function Index() {
       const res = await fetch(`${EXPO_PUBLIC_BACKEND_URL}/api/clouds/segment`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ image_base64: imageBase64 }) });
       if (!res.ok) { const txt = await res.text(); throw new Error(`Segmentation failed: ${res.status} ${txt}`) }
       const json: SegmentResponse = await res.json(); setSegments(json);
+      const st = computeStage(canvas.w, canvas.h, json.width, json.height); setStage(st);
       setShowCloudPanel(false); setShowCharPanel(false); setShowLibraryPanel(false);
-      spawnCharacters(json, desiredCounts, selectedTemplateIds);
+      spawnCharacters(json, desiredCounts, selectedTemplateIds, st);
     } catch (e: any) { setError(e?.message || "Segmentation error") } finally { setLoading(false) }
-  }, [imageBase64, EXPO_PUBLIC_BACKEND_URL, desiredCounts, selectedTemplateIds, renderSize.w, renderSize.h]);
+  }, [imageBase64, EXPO_PUBLIC_BACKEND_URL, desiredCounts, selectedTemplateIds, canvas, computeStage]);
 
-  const sizeFromBox = useCallback((kind: Personality, box: number[] | null) => {
-    const minPx = 16; const maxPx = Math.max(40, Math.floor(renderSize.w * 0.14));
+  const sizeFromBox = useCallback((kind: Personality, box: number[] | null, st: { w: number; h: number }, seg?: SegmentResponse) => {
+    const minPx = 14; const maxPx = Math.max(40, Math.floor(st.w * 0.14));
     const ratioMap: Record<Personality, number> = { shy: 0.08, adventurous: 0.1, courageous: 0.1, ferocious: 0.12 };
     const ratio = ratioMap[kind];
-    if (!box) return clamp(Math.floor((renderSize.w * ratio) * 0.6), minPx, maxPx);
-    const w = Math.max(1, box[2]); const h = Math.max(1, box[3]); const base = Math.min(w, h) * ratio; return clamp(Math.floor(base), minPx, maxPx);
-  }, [renderSize.w]);
+    if (!box || !seg) return clamp(Math.floor((st.w * ratio) * 0.6), minPx, maxPx);
+    const sx = st.w / seg.width; const sy = st.h / seg.height;
+    const w = Math.max(1, box[2] * sx); const h = Math.max(1, box[3] * sy);
+    const base = Math.min(w, h) * ratio; return clamp(Math.floor(base), minPx, maxPx);
+  }, []);
 
   function findGroupFor(kind: Personality, groups: Group[]): Group | null {
     if (!groups || groups.length === 0) return null;
-    if (kind === "adventurous") {
-      // prefer slides or platforms
-      const slide = groups.find(g => g.meta?.type === "slide"); if (slide) return slide;
-      const platform = groups.find(g => g.meta?.type === "platform"); if (platform) return platform;
-    } else if (kind === "shy") {
-      const hideout = groups.find(g => g.meta?.type === "hideout"); if (hideout) return hideout;
-    } else if (kind === "courageous") {
-      // choose central group
-      return groups[Math.floor(groups.length / 2)] || groups[0];
-    } else if (kind === "ferocious") {
-      // pick largest area group
-      const sorted = [...groups].sort((a,b) => (a.box[2]*a.box[3]) < (b.box[2]*b.box[3]) ? 1 : -1);
-      return sorted[0];
-    }
+    if (kind === "adventurous") { const slide = groups.find(g => g.meta?.type === "slide"); if (slide) return slide; const platform = groups.find(g => g.meta?.type === "platform"); if (platform) return platform }
+    if (kind === "shy") { const hideout = groups.find(g => g.meta?.type === "hideout"); if (hideout) return hideout }
+    if (kind === "courageous") { return groups[Math.floor(groups.length / 2)] || groups[0] }
+    if (kind === "ferocious") { const sorted = [...groups].sort((a,b) => (a.box[2]*a.box[3]) < (b.box[2]*b.box[3]) ? 1 : -1); return sorted[0] }
     return groups[0];
   }
 
-  function spawnCharacters(seg: SegmentResponse, counts: Record<Personality, number>, templateIds: string[]) {
-    const sx = (renderSize.w / seg.width) || 1; const sy = (renderSize.h / seg.height) || 1;
-    const scaledBoxes = (seg.boxes || []).map(b => [b[0] * sx, b[1] * sy, b[2] * sx, b[3] * sy]);
-    const groups = (seg.groups || []).map(g => ({ ...g, box: [g.box[0]*sx, g.box[1]*sy, g.box[2]*sx, g.box[3]*sy], meta: g.meta ? {
-      ...g.meta,
-      rail: g.meta.rail ? { p1: [g.meta.rail.p1[0]*sx, g.meta.rail.p1[1]*sy], p2: [g.meta.rail.p2[0]*sx, g.meta.rail.p2[1]*sy] } : null,
-    } : undefined }));
+  function spawnCharacters(seg: SegmentResponse, counts: Record<Personality, number>, templateIds: string[], st: { x: number; y: number; w: number; h: number }) {
+    const sx = st.w / seg.width; const sy = st.h / seg.height;
+    const scaledBoxes = (seg.boxes || []).map(b => [b[0], b[1], b[2], b[3]]); // keep in image coords; scale later when used
 
-    const randomBox = () => pick(scaledBoxes, scaledBoxes[0] || [renderSize.w*0.3, renderSize.h*0.3, 80, 40]);
+    const groups = (seg.groups || []).map(g => ({ ...g }));
+
+    const randomBox = () => pick(scaledBoxes, scaledBoxes[0] || [seg.width*0.3, seg.height*0.3, 80, 40]);
 
     const ferociousSpawns: { x: number; y: number }[] = [];
 
     const makeBase = (kind: Personality, idx: number): Character => {
       const colorMap: Record<Personality, string> = { shy: "#A0AEC0", adventurous: "#4ADE80", courageous: "#60A5FA", ferocious: "#F87171" };
       const g = findGroupFor(kind, groups as Group[]);
-      let boxForKind: number[] | null = null; let spawn = { x: renderSize.w * 0.3, y: renderSize.h * 0.3 };
+      let imgBox: number[] | null = null; let spawnImg = { x: seg.width * 0.3, y: seg.height * 0.3 };
       let rail: Character["rail"] = null;
       if (g) {
-        boxForKind = g.box as any;
-        // use rail if platform/slide
+        imgBox = g.box as any;
         if (g.meta?.rail) {
-          rail = { p1: { x: g.meta.rail.p1[0], y: g.meta.rail.p1[1] }, p2: { x: g.meta.rail.p2[0], y: g.meta.rail.p2[1] } };
-          spawn = { x: rail.p1.x, y: rail.p1.y };
+          rail = { p1: { x: g.meta.rail.p1[0]*sx, y: g.meta.rail.p1[1]*sy }, p2: { x: g.meta.rail.p2[0]*sx, y: g.meta.rail.p2[1]*sy } };
+          spawnImg = { x: g.meta.rail.p1[0], y: g.meta.rail.p1[1] };
         } else {
-          const c = { x: g.box[0] + g.box[2]/2, y: g.box[1] + g.box[3]/2 };
-          spawn = c;
+          spawnImg = { x: g.box[0] + g.box[2]/2, y: g.box[1] + g.box[3]/2 };
         }
-      } else {
-        boxForKind = randomBox(); spawn = centerOfBox(boxForKind);
-      }
+      } else { imgBox = randomBox(); const c = centerOfBox(imgBox); spawnImg = { x: c.x, y: c.y } }
 
-      const size = sizeFromBox(kind, boxForKind);
-      const c: Character = { id: `${kind}-${Date.now()}-${idx}`, kind, color: colorMap[kind], size, startX: clamp(spawn.x - size/2, 12, renderSize.w - size - 12), startY: clamp(spawn.y - size/2, 12, renderSize.h - size - 12), layer: kind === "shy" ? "behind" : "front", attractor: null, avoid: null, hopA: null, hopB: null, rail, spriteId: null };
-
-      if (kind === "adventurous" && g && g.meta?.rail) {
-        // hop along the rail extremes
-        c.hopA = { x: c.startX, y: c.startY };
-        c.hopB = { x: clamp(g.meta.rail.p2[0] - size/2, 12, renderSize.w - size - 12), y: clamp(g.meta.rail.p2[1] - size/2, 12, renderSize.h - size - 12) };
-      }
+      const size = sizeFromBox(kind, imgBox, st, seg);
+      // convert to stage coords
+      const spawnStage = { x: spawnImg.x * sx, y: spawnImg.y * sy };
+      const c: Character = { id: `${kind}-${Date.now()}-${idx}`, kind, color: colorMap[kind], size, startX: clamp(spawnStage.x - size/2, 6, st.w - size - 6), startY: clamp(spawnStage.y - size/2, 6, st.h - size - 6), layer: kind === "shy" ? "behind" : "front", attractor: null, avoid: null, hopA: null, hopB: null, rail, spriteId: null };
+      if (kind === "adventurous" && g && g.meta?.rail) { c.hopA = { x: c.startX, y: c.startY }; c.hopB = { x: clamp(g.meta.rail.p2[0]*sx - size/2, 6, st.w - size - 6), y: clamp(g.meta.rail.p2[1]*sy - size/2, 6, st.h - size - 6) } }
       if (kind === "ferocious") { ferociousSpawns.push({ x: c.startX, y: c.startY }) }
       return c;
     };
@@ -342,9 +290,7 @@ export default function Index() {
     setCharacters(list);
   }
 
-  const cfgFor = (c: Character): CharacterConfig | null => {
-    if (!c.spriteId) return null; const found = library.find(L => L.id === c.spriteId); return found || null;
-  };
+  const cfgFor = (c: Character): CharacterConfig | null => { if (!c.spriteId) return null; const found = library.find(L => L.id === c.spriteId); return found || null };
 
   return (
     <SafeAreaView style={styles.safe}>
@@ -360,7 +306,6 @@ export default function Index() {
           <TouchableOpacity style={styles.button} onPress={() => setShowOutlines(v => !v)}><Text style={styles.buttonText}>{showOutlines ? "Outlines On" : "Outlines Off"}</Text></TouchableOpacity>
         </View>
 
-        {/* Cloud groups panel */}
         {showCloudPanel && segments ? (
           <View style={styles.panelBox}>
             <Text style={styles.panelTitle}>Detected Cloud Groups</Text>
@@ -375,7 +320,6 @@ export default function Index() {
           </View>
         ) : null}
 
-        {/* Character selection panel */}
         {showCharPanel ? (
           <View style={styles.panelBox}>
             <Text style={styles.panelTitle}>Choose Personalities</Text>
@@ -406,76 +350,74 @@ export default function Index() {
               })}
             </ScrollView>
 
-            <TouchableOpacity style={[styles.button, { alignSelf: "flex-end" }]} onPress={() => { if (!segments) { Alert.alert("Detect first", "Run Detect Clouds before spawning."); return } spawnCharacters(segments, desiredCounts, selectedTemplateIds) }}>
+            <TouchableOpacity style={[styles.button, { alignSelf: "flex-end" }]} onPress={() => { if (!segments) { Alert.alert("Detect first", "Run Detect Clouds before spawning."); return } spawnCharacters(segments, desiredCounts, selectedTemplateIds, stage) }}>
               <Text style={styles.buttonText}>Apply & Spawn</Text>
             </TouchableOpacity>
           </View>
         ) : null}
 
-        {/* Library panel */}
         {showLibraryPanel ? (
           <View style={styles.panelBox}>
-            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-              <Text style={styles.panelTitle}>Character Library</Text>
-              <TouchableOpacity style={styles.button} onPress={seedLibrary}><Text style={styles.buttonText}>Seed</Text></TouchableOpacity>
-            </View>
+            <Text style={styles.panelTitle}>Character Library</Text>
             <ScrollView horizontal showsHorizontalScrollIndicator={false}>
               {library.map(cfg => (
-                <View key={cfg.id} style={[styles.card, { alignItems: 'center' }] }>
+                <View key={cfg.id} style={[styles.card, { alignItems: 'center' }]}>
                   <CreatureSvg cfg={cfg} size={36} fallbackColor={cfg.color} />
                   <Text style={styles.cardText}>{cfg.name}</Text>
                   <Text style={styles.cardSub}>{cfg.kind}</Text>
                 </View>
               ))}
             </ScrollView>
-            <Text style={styles.cardSub}>Selected magical characters will use matching library sprites when names overlap (e.g., Dragon → Cloud Dragon).</Text>
           </View>
         ) : null}
 
         {/* Full-screen canvas */}
-        <View style={styles.canvas} onLayout={(e) => { setRenderSize({ w: e.nativeEvent.layout.width, h: e.nativeEvent.layout.height }); }}>
+        <View style={styles.canvas} onLayout={(e) => { const cw = e.nativeEvent.layout.width, ch = e.nativeEvent.layout.height; setCanvas({ w: cw, h: ch }); const st = computeStage(cw, ch, segments?.width, segments?.height); setStage(st); }}>
           {imageUri ? (
-            <RNImage source={{ uri: imageUri }} style={StyleSheet.absoluteFillObject as any} resizeMode="cover" />
+            <RNImage source={{ uri: imageUri }} style={{ position: 'absolute', left: stage.x, top: stage.y, width: stage.w, height: stage.h }} resizeMode="stretch" />
           ) : (
             <View style={[StyleSheet.absoluteFill, styles.placeholder]}>
               <Text style={styles.placeholderText}>Capture a sky photo to begin</Text>
             </View>
           )}
 
-          {/* Behind characters */}
-          {characters.filter(c => c.layer === "behind").map((c) => (
-            <CharacterSprite key={c.id} c={c} bounds={renderSize} cfg={cfgFor(c)} />
-          ))}
+          {/* Stage overlay container */}
+          <View style={{ position: 'absolute', left: stage.x, top: stage.y, width: stage.w, height: stage.h }} pointerEvents="none">
+            {/* Behind characters */}
+            {characters.filter(c => c.layer === "behind").map((c) => (
+              <CharacterSprite key={c.id} c={c} bounds={{ w: stage.w, h: stage.h }} cfg={cfgFor(c)} />
+            ))}
 
-          {/* Group/polygon outlines with rails */}
-          {showOutlines && segments?.groups && segments.groups.length > 0 ? (
-            <Svg width={renderSize.w} height={renderSize.h} viewBox={`0 0 ${renderSize.w} ${renderSize.h}`}>
-              {segments.groups.map((g) => {
-                const d = g.polygon.points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p[0] * scale.sx} ${p[1] * scale.sy}`).join(' ') + ' Z';
-                const rail = g.meta?.rail;
-                return (
-                  <G key={`g-${g.id}`}>
-                    <Path d={d} stroke={g.color} strokeWidth={3} fill={g.color + '22'} />
-                    {rail ? (
-                      <Path d={`M ${rail.p1[0]*scale.sx} ${rail.p1[1]*scale.sy} L ${rail.p2[0]*scale.sx} ${rail.p2[1]*scale.sy}`} stroke={g.color} strokeDasharray="6 4" strokeWidth={3} />
-                    ) : null}
-                  </G>
-                );
-              })}
-            </Svg>
-          ) : showOutlines && segments ? (
-            <Svg width={renderSize.w} height={renderSize.h} viewBox={`0 0 ${renderSize.w} ${renderSize.h}`}>
-              {segments.polygons.map((poly, idx) => {
-                const d = poly.points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p[0] * scale.sx} ${p[1] * scale.sy}`).join(' ') + ' Z';
-                return <Path key={`p-${idx}`} d={d} stroke="#00D1FF" strokeWidth={3} fill="rgba(255,255,255,0.06)" />;
-              })}
-            </Svg>
-          ) : null}
+            {/* Group/polygon outlines with rails */}
+            {showOutlines && segments?.groups && segments.groups.length > 0 ? (
+              <Svg width={stage.w} height={stage.h} viewBox={`0 0 ${segments.width} ${segments.height}`}>
+                {segments.groups.map((g) => {
+                  const d = g.polygon.points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p[0]} ${p[1]}`).join(' ') + ' Z';
+                  const rail = g.meta?.rail;
+                  return (
+                    <G key={`g-${g.id}`}>
+                      <Path d={d} stroke={g.color} strokeWidth={3} fill={g.color + '22'} />
+                      {rail ? (
+                        <Path d={`M ${rail.p1[0]} ${rail.p1[1]} L ${rail.p2[0]} ${rail.p2[1]}`} stroke={g.color} strokeDasharray="6 4" strokeWidth={3} />
+                      ) : null}
+                    </G>
+                  );
+                })}
+              </Svg>
+            ) : showOutlines && segments ? (
+              <Svg width={stage.w} height={stage.h} viewBox={`0 0 ${segments.width} ${segments.height}`}>
+                {segments.polygons.map((poly, idx) => {
+                  const d = poly.points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p[0]} ${p[1]}`).join(' ') + ' Z';
+                  return <Path key={`p-${idx}`} d={d} stroke="#00D1FF" strokeWidth={3} fill="rgba(255,255,255,0.06)" />;
+                })}
+              </Svg>
+            ) : null}
 
-          {/* Front characters */}
-          {characters.filter(c => c.layer === "front").map((c) => (
-            <CharacterSprite key={c.id} c={c} bounds={renderSize} cfg={cfgFor(c)} />
-          ))}
+            {/* Front characters */}
+            {characters.filter(c => c.layer === "front").map((c) => (
+              <CharacterSprite key={c.id} c={c} bounds={{ w: stage.w, h: stage.h }} cfg={cfgFor(c)} />
+            ))}
+          </View>
 
           {loading ? (<View style={styles.loadingOverlay}><ActivityIndicator size="large" color="#fff" /></View>) : null}
         </View>
