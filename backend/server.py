@@ -239,13 +239,13 @@ def _shape_metrics(hull_pts: List[List[int]], members_idx: List[int], boxes: Lis
 # ------------------ REAL OBJECT TEMPLATE MATCHING ------------------
 
 def _template_library() -> Dict[str, np.ndarray]:
-    """Return a library of simple 2D silhouettes in [0,1] x [0,1] space.
-    Each template is an Nx2 array (float) forming a closed polygon.
+    """Library of 2D silhouettes in [0,1]^2 as closed polygons.
+    Expanded with common household and tool shapes for better matching.
     """
     def rect(rx=0.2, ry=0.2, rw=0.6, rh=0.6):
         x, y, w, h = rx, ry, rw, rh
         return np.array([[x,y],[x+w,y],[x+w,y+h],[x,y+h]], dtype=np.float32)
-    def circle(cx=0.5, cy=0.5, r=0.45, n=32):
+    def circle(cx=0.5, cy=0.5, r=0.45, n=36):
         t = np.linspace(0, 2*np.pi, n, endpoint=False)
         return np.stack([cx + r*np.cos(t), cy + r*np.sin(t)], axis=1).astype(np.float32)
     def triangle():
@@ -256,34 +256,52 @@ def _template_library() -> Dict[str, np.ndarray]:
         return np.array([[0.2,0.2],[0.8,0.2],[0.8,0.35],[0.6,0.35],[0.6,0.8],[0.4,0.8],[0.4,0.35],[0.2,0.35]], dtype=np.float32)
     def l_shape():
         return np.array([[0.2,0.2],[0.5,0.2],[0.5,0.6],[0.8,0.6],[0.8,0.8],[0.2,0.8]], dtype=np.float32)
-    def star(n=5):
-        t = np.linspace(0, 2*np.pi, n*2, endpoint=False)
-        r = np.array([0.45 if i%2==0 else 0.18 for i in range(n*2)])
-        pts = np.stack([0.5 + r*np.cos(t), 0.5 + r*np.sin(t)], axis=1)
-        return pts.astype(np.float32)
+    def hexagon():
+        t = np.linspace(0, 2*np.pi, 6, endpoint=False)
+        return np.stack([0.5 + 0.45*np.cos(t), 0.5 + 0.45*np.sin(t)], axis=1).astype(np.float32)
+    def arrow():
+        return np.array([[0.2,0.45],[0.65,0.45],[0.65,0.3],[0.8,0.5],[0.65,0.7],[0.65,0.55],[0.2,0.55]], dtype=np.float32)
+    def crescent(n=24):
+        outer = circle(0.55,0.5,0.35,n)
+        inner = circle(0.45,0.5,0.25,n)[::-1]
+        return np.vstack([outer, inner])
+    def cross():
+        return np.array([[0.4,0.2],[0.6,0.2],[0.6,0.4],[0.8,0.4],[0.8,0.6],[0.6,0.6],[0.6,0.8],[0.4,0.8],[0.4,0.6],[0.2,0.6],[0.2,0.4],[0.4,0.4]], dtype=np.float32)
 
     templates = {
+        # kitchen & tools
         "pot": u_shape(),
-        "pan": rect(0.25,0.4,0.5,0.3),
+        "pan": rect(0.25,0.45,0.5,0.25),
+        "bottle": rect(0.45,0.2,0.1,0.6),
+        "cup": rect(0.35,0.45,0.3,0.25),
+        "kettle": rect(0.35,0.35,0.3,0.35),
+        "spoon": rect(0.47,0.2,0.06,0.6),
+        "fork": rect(0.46,0.2,0.08,0.6),
+        "knife": rect(0.46,0.2,0.08,0.6),
+        "ladle": rect(0.45,0.15,0.1,0.7),
+        "spatula": rect(0.43,0.2,0.14,0.6),
+        "tongs": rect(0.42,0.2,0.16,0.6),
         "hammer": t_shape(),
         "wrench": l_shape(),
-        "bottle": rect(0.4,0.2,0.2,0.6),
-        "cup": rect(0.35,0.4,0.3,0.3),
-        "teapot": rect(0.3,0.3,0.4,0.4),
-        "spoon": rect(0.45,0.2,0.1,0.6),
-        "fork": rect(0.47,0.2,0.06,0.6),
-        "knife": rect(0.46,0.2,0.08,0.6),
+        "scissors": rect(0.4,0.25,0.2,0.5),
+        # apparel & accessories
         "umbrella": triangle(),
         "hat": triangle(),
         "boot": l_shape(),
+        # transport & animals
         "fish": circle(0.45,0.5,0.25,20),
         "bird": triangle(),
-        "plane": triangle(),
-        "car": rect(0.25,0.4,0.5,0.25),
+        "plane": arrow(),
+        "car": rect(0.25,0.45,0.5,0.22),
+        # buildings & symbols
         "house": np.array([[0.2,0.5],[0.5,0.2],[0.8,0.5],[0.8,0.85],[0.2,0.85]], dtype=np.float32),
         "tree": triangle(),
-        "heart": np.array([[0.5,0.2],[0.7,0.35],[0.8,0.5],[0.5,0.85],[0.2,0.5],[0.3,0.35]], dtype=np.float32),
-        "star": star(),
+        "heart": np.array([[0.5,0.25],[0.65,0.38],[0.75,0.5],[0.5,0.85],[0.25,0.5],[0.35,0.38]], dtype=np.float32),
+        "star": hexagon(),
+        "ring": circle(0.5,0.5,0.45,36),
+        "crescent": crescent(28),
+        "arrow": arrow(),
+        "cross": cross(),
         "circle": circle(),
         "rect": rect(),
     }
@@ -296,24 +314,19 @@ def _contour_from_points(pts: np.ndarray) -> np.ndarray:
 
 
 def _match_real_object(hull_pts: List[List[int]], angle_deg: float, bbox: List[int]) -> Dict[str, Any]:
-    """Return best matching real object template with trace points.
-    Uses cv2.matchShapes on Hu moments; lower score is better.
-    """
     templates = _template_library()
     gx, gy, gw, gh = bbox
 
-    # prepare group contour normalized
     group_cnt = _contour_from_points(np.array(hull_pts, dtype=np.float32))
 
     best_label = None
     best_score = 1e9
     best_trace = None
 
-    ang = -angle_deg  # screen Y-down correction
+    ang = -angle_deg
     ca, sa = np.cos(np.radians(ang)), np.sin(np.radians(ang))
 
     for label, tpts in templates.items():
-        # center around (0.5,0.5), rotate, scale to bbox, translate
         t = tpts - 0.5
         rot = np.stack([t[:,0]*ca - t[:,1]*sa, t[:,0]*sa + t[:,1]*ca], axis=1)
         scaled = np.stack([gx + (rot[:,0] + 0.5) * gw, gy + (rot[:,1] + 0.5) * gh], axis=1)
@@ -327,8 +340,7 @@ def _match_real_object(hull_pts: List[List[int]], angle_deg: float, bbox: List[i
             best_label = label
             best_trace = scaled.astype(int).tolist()
 
-    # Thresholding: accept only if reasonably close
-    accepted = best_score < 0.65
+    accepted = best_score < 0.6
     return {
         "object_label": best_label if accepted else None,
         "match_score": best_score,
@@ -345,7 +357,6 @@ def _classify_group(img_w: int, img_h: int, hull_pts: List[List[int]], members_i
     angle_abs = abs(m["angle"])  # 0 ~ horizontal
     members = [boxes[i] for i in members_idx]
 
-    # Ladder detection
     if len(members) >= 3:
         xs = [b[0] + b[2] / 2.0 for b in members]
         ys = [b[1] + b[3] / 2.0 for b in members]
@@ -354,7 +365,6 @@ def _classify_group(img_w: int, img_h: int, hull_pts: List[List[int]], members_i
         if aspect < 0.8 and y_span > 0.6 and x_var < 0.15:
             rail = {"p1": [gx + gw * 0.5, gy + gh - 4], "p2": [gx + gw * 0.5, gy + 4]}
             meta = {"type": "ladder", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": rail}
-            # attach real object guess
             guess = _match_real_object(hull_pts, m["angle"], [gx, gy, gw, gh])
             meta.update(guess)
             return meta
@@ -390,7 +400,6 @@ def _classify_group(img_w: int, img_h: int, hull_pts: List[List[int]], members_i
     else:
         meta = {"type": "blob", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": None}
 
-    # Attach real object best-guess & trace
     guess = _match_real_object(hull_pts, m["angle"], [gx, gy, gw, gh])
     meta.update(guess)
     return meta
