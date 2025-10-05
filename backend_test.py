@@ -14,8 +14,8 @@ import json
 import sys
 from typing import Dict, List, Any
 
-# Test configuration
-BASE_URL = "http://localhost:8001/api"
+# Test configuration - Use production URL from frontend env
+BASE_URL = "https://cloudventure.preview.emergentagent.com/api"
 TEST_RESULTS = []
 
 def log_test(test_name: str, success: bool, message: str = "", details: Dict = None):
