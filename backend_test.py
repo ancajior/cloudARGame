@@ -468,39 +468,64 @@ def test_get_endpoint(doc_id: str):
         log_test("Get API General", False, f"Unexpected error: {str(e)}")
 
 def main():
-    """Run all backend tests"""
-    print("🧪 Starting Backend API Tests for Cloud Segmentation App")
-    print("=" * 60)
+    """Run all backend tests including DBSCAN grouping scenarios"""
+    print("🧪 Starting Backend API Tests for Cloud Segmentation App - DBSCAN Grouping Focus")
+    print("=" * 80)
     
-    # Step 1: Generate synthetic image
-    image_base64 = generate_synthetic_cloud_image()
-    if not image_base64:
-        print("❌ Cannot proceed without test image")
-        return False
+    # DBSCAN Grouping Tests - Primary Focus
+    print("\n🎯 DBSCAN GROUPING TESTS")
+    print("-" * 40)
     
-    # Step 2: Test segment endpoint
-    segment_result = test_segment_endpoint(image_base64)
-    if not segment_result:
-        print("❌ Cannot proceed without segment results")
-        return False
+    # Scenario 1: Multiple separate clouds (expect >= 3 groups)
+    print("\n1️⃣ Testing Multiple Separate Clouds...")
+    image1 = generate_synthetic_cloud_image("multiple_separate")
+    if image1:
+        result1 = test_dbscan_grouping(image1, "multiple_separate", expected_groups=3)
     
-    # Step 3: Test save endpoint
-    saved_id = test_save_endpoint(image_base64, segment_result["polygons"])
-    if not saved_id:
-        print("❌ Cannot proceed without saved document")
-        return False
+    # Scenario 2: Two nearby clouds + one distant (expect 2 groups)
+    print("\n2️⃣ Testing Two Nearby + One Distant...")
+    image2 = generate_synthetic_cloud_image("two_nearby_one_distant")
+    if image2:
+        result2 = test_dbscan_grouping(image2, "two_nearby_one_distant")
     
-    # Step 4: Test list endpoint
-    list_count = test_list_endpoint()
+    # Scenario 3: Shape variance (elongated vs round)
+    print("\n3️⃣ Testing Shape Variance...")
+    image3 = generate_synthetic_cloud_image("shape_variance")
+    if image3:
+        result3 = test_dbscan_grouping(image3, "shape_variance")
     
-    # Step 5: Test get endpoint
-    if saved_id:
-        test_get_endpoint(saved_id)
+    # Scenario 4: Edge case - tiny specks filtered out
+    print("\n4️⃣ Testing Edge Case - Tiny Specks...")
+    image4 = generate_synthetic_cloud_image("edge_cases_tiny")
+    if image4:
+        result4 = test_dbscan_grouping(image4, "edge_cases_tiny")
+    
+    # Scenario 5: Edge case - no clouds
+    print("\n5️⃣ Testing Edge Case - No Clouds...")
+    image5 = generate_synthetic_cloud_image("no_clouds")
+    if image5:
+        result5 = test_dbscan_grouping(image5, "no_clouds")
+    
+    # Basic API Tests (for regression)
+    print("\n📋 BASIC API REGRESSION TESTS")
+    print("-" * 40)
+    
+    # Use the first image for basic tests
+    if image1:
+        # Test basic segment endpoint
+        segment_result = test_segment_endpoint(image1)
+        if segment_result:
+            # Test save endpoint
+            saved_id = test_save_endpoint(image1, segment_result["polygons"])
+            if saved_id:
+                # Test list and get endpoints
+                test_list_endpoint()
+                test_get_endpoint(saved_id)
     
     # Summary
-    print("\n" + "=" * 60)
-    print("📊 TEST SUMMARY")
-    print("=" * 60)
+    print("\n" + "=" * 80)
+    print("📊 DBSCAN GROUPING TEST SUMMARY")
+    print("=" * 80)
     
     passed = sum(1 for result in TEST_RESULTS if result["success"])
     total = len(TEST_RESULTS)
@@ -509,6 +534,16 @@ def main():
     print(f"Passed: {passed}")
     print(f"Failed: {total - passed}")
     
+    # Group results by category
+    dbscan_tests = [r for r in TEST_RESULTS if "DBSCAN" in r["test"]]
+    basic_tests = [r for r in TEST_RESULTS if "DBSCAN" not in r["test"]]
+    
+    dbscan_passed = sum(1 for r in dbscan_tests if r["success"])
+    basic_passed = sum(1 for r in basic_tests if r["success"])
+    
+    print(f"\nDBSCAN Tests: {dbscan_passed}/{len(dbscan_tests)} passed")
+    print(f"Basic API Tests: {basic_passed}/{len(basic_tests)} passed")
+    
     if total - passed > 0:
         print("\n❌ FAILED TESTS:")
         for result in TEST_RESULTS:
@@ -516,7 +551,11 @@ def main():
                 print(f"  - {result['test']}: {result['message']}")
     
     success_rate = (passed / total) * 100 if total > 0 else 0
-    print(f"\nSuccess Rate: {success_rate:.1f}%")
+    print(f"\nOverall Success Rate: {success_rate:.1f}%")
+    
+    # Focus on DBSCAN success rate
+    dbscan_success_rate = (dbscan_passed / len(dbscan_tests)) * 100 if dbscan_tests else 0
+    print(f"DBSCAN Success Rate: {dbscan_success_rate:.1f}%")
     
     return success_rate >= 80  # Consider 80%+ as overall success
 
