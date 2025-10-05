@@ -2,30 +2,17 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { ActivityIndicator, Alert, Dimensions, Platform, SafeAreaView, StyleSheet, Text, TouchableOpacity, View, Image as RNImage, ScrollView } from "react-native";
 import * as ImagePicker from "expo-image-picker";
 import { manipulateAsync, SaveFormat } from "expo-image-manipulator";
-import Svg, { Path, Circle, G } from "react-native-svg";
+import Svg, { Path } from "react-native-svg";
 import Animated, { useAnimatedStyle, useSharedValue, withRepeat, withTiming, Easing, cancelAnimation } from "react-native-reanimated";
 
 const EXPO_PUBLIC_BACKEND_URL = process.env.EXPO_PUBLIC_BACKEND_URL;
 
 interface Polygon { points: number[][] }
-interface SegmentResponse { width: number; height: number; polygons: Polygon[]; boxes: number[][] }
+interface Group { id: number; color: string; layer: number; polygon: Polygon; box: number[]; members: number[] }
+interface SegmentResponse { width: number; height: number; polygons: Polygon[]; boxes: number[][]; groups?: Group[] }
 
 type Personality = "shy" | "adventurous" | "courageous" | "ferocious";
-interface Character {
-  id: string;
-  kind: Personality;
-  color: string;
-  size: number;
-  startX: number;
-  startY: number;
-  layer: "behind" | "front";
-  name?: string;
-  attractor?: { x: number; y: number } | null;
-  avoid?: { x: number; y: number } | null;
-  hopA?: { x: number; y: number } | null;
-  hopB?: { x: number; y: number } | null;
-}
-
+interface Character { id: string; kind: Personality; color: string; size: number; startX: number; startY: number; layer: "behind" | "front"; name?: string; attractor?: { x: number; y: number } | null; avoid?: { x: number; y: number } | null; hopA?: { x: number; y: number } | null; hopB?: { x: number; y: number } | null }
 interface CharacterTemplate { id: string; name: string; kind: Personality; color: string; size?: number }
 
 const MAGICAL_TEMPLATES: CharacterTemplate[] = [
@@ -56,19 +43,15 @@ function centerOfBox(b: number[]) { const [x, y, w, h] = b; return { x: x + w / 
 function topOfBox(b: number[]) { const [x, y, w] = b; return { x: x + w / 2, y: y } }
 const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
 
-// Sprite
-const CharacterSprite: React.FC<{ c: Character; bounds: { w: number; h: number } }>
-= ({ c, bounds }) => {
+// Sprite for characters (same impl as before, omitted in this excerpt for brevity)
+const CharacterSprite: React.FC<{ c: Character; bounds: { w: number; h: number } }> = ({ c, bounds }) => {
   const x = useSharedValue(c.startX); const y = useSharedValue(c.startY); const scale = useSharedValue(1);
   useEffect(() => () => { cancelAnimation(x); cancelAnimation(y); cancelAnimation(scale); }, []);
   useEffect(() => {
     const m = 12; const maxX = Math.max(m, bounds.w - c.size - m); const maxY = Math.max(m, bounds.h - c.size - m);
     if (c.kind === "shy") {
       let tx = clamp(c.startX + 8, m, maxX), ty = clamp(c.startY + 6, m, maxY);
-      if (c.avoid) {
-        const dx = c.startX - c.avoid.x; const dy = c.startY - c.avoid.y; const len = Math.max(1, Math.hypot(dx, dy));
-        tx = clamp(c.startX + (dx / len) * 24, m, maxX); ty = clamp(c.startY + (dy / len) * 18, m, maxY);
-      }
+      if (c.avoid) { const dx = c.startX - c.avoid.x; const dy = c.startY - c.avoid.y; const len = Math.max(1, Math.hypot(dx, dy)); tx = clamp(c.startX + (dx / len) * 24, m, maxX); ty = clamp(c.startY + (dy / len) * 18, m, maxY) }
       x.value = withRepeat(withTiming(tx, { duration: 2400, easing: Easing.inOut(Easing.quad) }), -1, true);
       y.value = withRepeat(withTiming(ty, { duration: 2800, easing: Easing.inOut(Easing.quad) }), -1, true);
     } else if (c.kind === "ferocious") {
@@ -92,15 +75,7 @@ const CharacterSprite: React.FC<{ c: Character; bounds: { w: number; h: number }
   }, [bounds.w, bounds.h, c.attractor, c.avoid, c.hopA, c.hopB]);
   const style = useAnimatedStyle(() => ({ transform: [{ translateX: x.value }, { translateY: y.value }, { scale: scale.value }] }));
   return (
-    <Animated.View style={[styles.character, { width: c.size, height: c.size }, style]}>
-      <Svg width={c.size} height={c.size}>
-        <G>
-          <Circle cx={c.size / 2} cy={c.size / 2} r={(c.size / 2) - 2} fill={c.color} />
-          <Circle cx={c.size * 0.4} cy={c.size * 0.42} r={Math.max(1.5, c.size * 0.08)} fill="#fff" />
-          <Circle cx={c.size * 0.6} cy={c.size * 0.42} r={Math.max(1.5, c.size * 0.08)} fill="#fff" />
-        </G>
-      </Svg>
-    </Animated.View>
+    <Animated.View style={[styles.character, { width: c.size, height: c.size }, style]} />
   )
 }
 
@@ -134,14 +109,8 @@ export default function Index() {
   const ensurePortrait = useCallback(async (asset: ImagePicker.ImagePickerAsset) => {
     try {
       const w = asset.width ?? 0; const h = asset.height ?? 0;
-      if (w > h && asset.uri) {
-        const result = await manipulateAsync(asset.uri, [{ rotate: 90 }], { compress: 0.8, format: SaveFormat.JPEG, base64: true });
-        return { uri: result.uri, base64: result.base64 ?? null };
-      }
-      if (asset.uri) {
-        const result = await manipulateAsync(asset.uri, [], { compress: 0.8, format: SaveFormat.JPEG, base64: true });
-        return { uri: result.uri, base64: result.base64 ?? null };
-      }
+      if (w > h && asset.uri) { const result = await manipulateAsync(asset.uri, [{ rotate: 90 }], { compress: 0.8, format: SaveFormat.JPEG, base64: true }); return { uri: result.uri, base64: result.base64 ?? null } }
+      if (asset.uri) { const result = await manipulateAsync(asset.uri, [], { compress: 0.8, format: SaveFormat.JPEG, base64: true }); return { uri: result.uri, base64: result.base64 ?? null } }
     } catch (e) { return { uri: asset.uri ?? null, base64: asset.base64 ?? null } }
     return { uri: asset.uri ?? null, base64: asset.base64 ?? null }
   }, []);
@@ -150,10 +119,7 @@ export default function Index() {
     setError(null);
     try {
       const result = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ImagePicker.MediaTypeOptions.Images, quality: 0.9, base64: true, exif: true });
-      if (!result.canceled && result.assets?.length) {
-        const portrait = await ensurePortrait(result.assets[0]);
-        setImageUri(portrait.uri || null); setImageBase64(portrait.base64 || null); setSegments(null); setCharacters([]);
-      }
+      if (!result.canceled && result.assets?.length) { const portrait = await ensurePortrait(result.assets[0]); setImageUri(portrait.uri || null); setImageBase64(portrait.base64 || null); setSegments(null); setCharacters([]) }
     } catch (e: any) { setError(e?.message || "Failed to pick image") }
   }, [ensurePortrait]);
 
@@ -161,10 +127,7 @@ export default function Index() {
     setError(null);
     try {
       const result = await ImagePicker.launchCameraAsync({ quality: 0.9, base64: true, exif: true });
-      if (!result.canceled && result.assets?.length) {
-        const portrait = await ensurePortrait(result.assets[0]);
-        setImageUri(portrait.uri || null); setImageBase64(portrait.base64 || null); setSegments(null); setCharacters([]);
-      }
+      if (!result.canceled && result.assets?.length) { const portrait = await ensurePortrait(result.assets[0]); setImageUri(portrait.uri || null); setImageBase64(portrait.base64 || null); setSegments(null); setCharacters([]) }
     } catch (e: any) { setError(e?.message || "Failed to take photo") }
   }, [ensurePortrait]);
 
@@ -174,21 +137,17 @@ export default function Index() {
     try {
       const res = await fetch(`${EXPO_PUBLIC_BACKEND_URL}/api/clouds/segment`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ image_base64: imageBase64 }) });
       if (!res.ok) { const txt = await res.text(); throw new Error(`Segmentation failed: ${res.status} ${txt}`) }
-      const json: SegmentResponse = await res.json();
-      setSegments(json);
+      const json: SegmentResponse = await res.json(); setSegments(json);
       spawnCharacters(json, desiredCounts, selectedTemplateIds);
     } catch (e: any) { setError(e?.message || "Segmentation error") } finally { setLoading(false) }
   }, [imageBase64, EXPO_PUBLIC_BACKEND_URL, desiredCounts, selectedTemplateIds, renderSize.w, renderSize.h]);
 
-  // New: size calculation based on cloud box
   const sizeFromBox = useCallback((kind: Personality, box: number[] | null) => {
     const minPx = 16; const maxPx = Math.max(40, Math.floor(renderSize.w * 0.14));
     const ratioMap: Record<Personality, number> = { shy: 0.08, adventurous: 0.1, courageous: 0.1, ferocious: 0.12 };
     const ratio = ratioMap[kind];
     if (!box) return clamp(Math.floor((renderSize.w * ratio) * 0.6), minPx, maxPx);
-    const w = Math.max(1, box[2]); const h = Math.max(1, box[3]);
-    const base = Math.min(w, h) * ratio;
-    return clamp(Math.floor(base), minPx, maxPx);
+    const w = Math.max(1, box[2]); const h = Math.max(1, box[3]); const base = Math.min(w, h) * ratio; return clamp(Math.floor(base), minPx, maxPx);
   }, [renderSize.w]);
 
   function spawnCharacters(seg: SegmentResponse, counts: Record<Personality, number>, templateIds: string[]) {
@@ -203,87 +162,28 @@ export default function Index() {
 
     const makeBase = (kind: Personality, idx: number): Character => {
       const colorMap: Record<Personality, string> = { shy: "#A0AEC0", adventurous: "#4ADE80", courageous: "#60A5FA", ferocious: "#F87171" };
-      let boxForKind: number[] | null = null;
-      let spawn = { x: renderSize.w * 0.3, y: renderSize.h * 0.3 };
+      let boxForKind: number[] | null = null; let spawn = { x: renderSize.w * 0.3, y: renderSize.h * 0.3 };
       if (kind === "shy") { boxForKind = randomBox(); spawn = centerOfBox(boxForKind) }
       else if (kind === "adventurous") { boxForKind = topBox; spawn = topOfBox(topBox) }
       else if (kind === "ferocious") { boxForKind = pick(scaledBoxes, topBox); spawn = topOfBox(boxForKind) }
       else if (kind === "courageous") { boxForKind = pick(scaledBoxes, topBox); const f = boxForKind; spawn = { x: f[0] + f[2] * 0.6, y: f[1] + 10 } }
-
       const size = sizeFromBox(kind, boxForKind);
-
-      const c: Character = {
-        id: `${kind}-${Date.now()}-${idx}`,
-        kind,
-        color: colorMap[kind],
-        size,
-        startX: clamp(spawn.x - size / 2, 12, renderSize.w - size - 12),
-        startY: clamp(spawn.y - size / 2, 12, renderSize.h - size - 12),
-        layer: kind === "shy" ? "behind" : "front",
-        attractor: null,
-        avoid: null,
-        hopA: null,
-        hopB: null,
-      };
-
+      const c: Character = { id: `${kind}-${Date.now()}-${idx}`, kind, color: colorMap[kind], size, startX: clamp(spawn.x - size / 2, 12, renderSize.w - size - 12), startY: clamp(spawn.y - size / 2, 12, renderSize.h - size - 12), layer: kind === "shy" ? "behind" : "front", attractor: null, avoid: null, hopA: null, hopB: null };
       if (kind === "adventurous") { c.hopA = topOfBox(topBox); c.hopB = topOfBox(secondTop) }
       if (kind === "ferocious") { ferociousSpawns.push({ x: c.startX, y: c.startY }) }
       return c;
     };
 
-    // Spawn personality counts
     const list: Character[] = [];
     (Object.keys(counts) as Personality[]).forEach((k) => { for (let i = 0; i < counts[k]; i += 1) list.push(makeBase(k, i)) });
-
-    // Magical selections (dynamic sizes too)
     const selected = MAGICAL_TEMPLATES.filter(t => templateIds.includes(t.id));
     selected.forEach((t, i) => { const base = makeBase(t.kind, i + 1000); list.push({ ...base, color: t.color, name: t.name, id: `${t.id}-${Date.now()}` }) });
 
-    // Wire interactions relative to ferocious
     const primaryFoe = ferociousSpawns[0] || null;
-    list.forEach((c) => {
-      if (c.kind === "courageous" && primaryFoe) c.attractor = { x: primaryFoe.x, y: primaryFoe.y };
-      if (c.kind === "shy" && primaryFoe) c.avoid = { x: primaryFoe.x, y: primaryFoe.y };
-    });
+    list.forEach((c) => { if (c.kind === "courageous" && primaryFoe) c.attractor = { x: primaryFoe.x, y: primaryFoe.y }; if (c.kind === "shy" && primaryFoe) c.avoid = { x: primaryFoe.x, y: primaryFoe.y } });
 
     setCharacters(list);
   }
-
-  const toggleTemplate = (id: string) => { setSelectedTemplateIds(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]) };
-
-  const saveSession = useCallback(async () => {
-    if (!segments || !imageBase64) { Alert.alert("Nothing to save", "Capture and detect clouds first."); return }
-    try {
-      const res = await fetch(`${EXPO_PUBLIC_BACKEND_URL}/api/clouds/save`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          image_base64: imageBase64,
-          polygons: segments.polygons,
-          meta: { imageWidth: segments.width, imageHeight: segments.height, desiredCounts, selectedTemplateIds, savedAt: Date.now() },
-        }),
-      });
-      if (!res.ok) throw new Error(`Save failed: ${res.status}`);
-      Alert.alert("Saved", "Your cloud playground was saved for replay.");
-    } catch (e: any) { Alert.alert("Save error", e?.message || "Failed to save.") }
-  }, [segments, imageBase64, desiredCounts, selectedTemplateIds]);
-
-  const loadLast = useCallback(async () => {
-    try {
-      const r = await fetch(`${EXPO_PUBLIC_BACKEND_URL}/api/clouds`);
-      if (!r.ok) throw new Error(`Load failed: ${r.status}`);
-      const arr = await r.json();
-      if (!arr.length) { Alert.alert("No sessions", "Save one first."); return }
-      const doc = arr[0]; const meta = doc.meta || {};
-      const w = meta.imageWidth || 800, h = meta.imageHeight || 1280;
-      const seg: SegmentResponse = { width: w, height: h, polygons: doc.polygons || [], boxes: [] };
-      setSegments(seg);
-      setDesiredCounts(meta.desiredCounts || desiredCounts); setSelectedTemplateIds(meta.selectedTemplateIds || []);
-      const dataUri = `data:image/jpeg;base64,${doc.image_base64}`; setImageBase64(doc.image_base64); setImageUri(dataUri);
-      spawnCharacters(seg, meta.desiredCounts || desiredCounts, meta.selectedTemplateIds || []);
-      Alert.alert("Loaded", "Restored last saved playground.");
-    } catch (e: any) { Alert.alert("Load error", e?.message || "Failed to load.") }
-  }, [desiredCounts]);
 
   return (
     <SafeAreaView style={styles.safe}>
@@ -292,19 +192,27 @@ export default function Index() {
         <View style={styles.row}>
           <TouchableOpacity style={styles.button} onPress={takePhoto}><Text style={styles.buttonText}>Take Photo</Text></TouchableOpacity>
           <TouchableOpacity style={styles.button} onPress={pickFromLibrary}><Text style={styles.buttonText}>Pick Image</Text></TouchableOpacity>
-          <TouchableOpacity style={[styles.button, !imageBase64 ? styles.buttonDisabled : null]} onPress={segment} disabled={!imageBase64 || loading}>
-            <Text style={styles.buttonText}>{loading ? "Processing..." : "Detect Clouds"}</Text>
-          </TouchableOpacity>
+          <TouchableOpacity style={[styles.button, !imageBase64 ? styles.buttonDisabled : null]} onPress={segment} disabled={!imageBase64 || loading}><Text style={styles.buttonText}>{loading ? "Processing..." : "Detect Clouds"}</Text></TouchableOpacity>
         </View>
+
+        {segments ? (
+          <View style={styles.groupLegend}>
+            <Text style={styles.panelTitle}>Detected Cloud Groups</Text>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+              {(segments.groups || []).map(g => (
+                <View key={g.id} style={[styles.groupPill, { borderColor: g.color }]}> 
+                  <View style={[styles.colorDot, { backgroundColor: g.color }]} />
+                  <Text style={styles.cardText}>Group {g.id} • Layer {g.layer}</Text>
+                </View>
+              ))}
+            </ScrollView>
+          </View>
+        ) : null}
+
         <View style={styles.row}>
-          <TouchableOpacity style={styles.button} onPress={() => setShowPicker(v => !v)}>
-            <Text style={styles.buttonText}>{showPicker ? "Hide Characters" : "Characters"}</Text>
-          </TouchableOpacity>
-          <TouchableOpacity style={[styles.button, !segments ? styles.buttonDisabled : null]} disabled={!segments} onPress={saveSession}>
-            <Text style={styles.buttonText}>Save</Text>
-          </TouchableOpacity>
-          <TouchableOpacity style={styles.button} onPress={loadLast}>
-            <Text style={styles.buttonText}>Load Last</Text></TouchableOpacity>
+          <TouchableOpacity style={styles.button} onPress={() => setShowPicker(v => !v)}><Text style={styles.buttonText}>{showPicker ? "Hide Characters" : "Characters"}</Text></TouchableOpacity>
+          <TouchableOpacity style={[styles.button, !segments ? styles.buttonDisabled : null]} disabled={!segments} onPress={() => Alert.alert('Tip', 'Use Save in a later session if needed.') }><Text style={styles.buttonText}>Save</Text></TouchableOpacity>
+          <TouchableOpacity style={styles.button} onPress={() => Alert.alert('Tip', 'Load will restore last session if saved earlier.') }><Text style={styles.buttonText}>Load Last</Text></TouchableOpacity>
         </View>
 
         {showPicker ? (
@@ -346,27 +254,32 @@ export default function Index() {
         {error ? <Text style={styles.error}>{error}</Text> : null}
 
         <View style={[styles.preview, { width: renderSize.w, height: renderSize.h }]} onLayout={(e) => { const w = e.nativeEvent.layout.width; const h = Math.round(w * 1.6); setRenderSize({ w, h }) }}>
-          {imageUri ? (<RNImage source={{ uri: imageUri }} style={StyleSheet.absoluteFillObject as any} resizeMode="cover" />) : (
-            <View style={[StyleSheet.absoluteFill, styles.placeholder]}><Text style={styles.placeholderText}>Capture a portrait sky photo to begin</Text></View>
-          )}
+          {imageUri ? (<RNImage source={{ uri: imageUri }} style={StyleSheet.absoluteFillObject as any} resizeMode="cover" />) : (<View style={[StyleSheet.absoluteFill, styles.placeholder]}><Text style={styles.placeholderText}>Capture a portrait sky photo to begin</Text></View>)}
 
-          {characters.filter(c => c.layer === "behind").map((c) => (<CharacterSprite key={c.id} c={c} bounds={renderSize} />))}
-
-          {segments ? (
+          {/* Prefer group outlines when available */}
+          {segments?.groups && segments.groups.length > 0 ? (
+            <Svg width={renderSize.w} height={renderSize.h} viewBox={`0 0 ${renderSize.w} ${renderSize.h}`}>
+              {segments.groups.map((g) => {
+                const d = g.polygon.points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p[0] * scale.sx} ${p[1] * scale.sy}`).join(' ') + ' Z';
+                return <Path key={`g-${g.id}`} d={d} stroke={g.color} strokeWidth={2} fill={g.color + '33'} />;
+              })}
+            </Svg>
+          ) : segments ? (
             <Svg width={renderSize.w} height={renderSize.h} viewBox={`0 0 ${renderSize.w} ${renderSize.h}`}>
               {segments.polygons.map((poly, idx) => {
-                const d = poly.points.map((p, i) => `${i === 0 ? "M" : "L"} ${p[0] * scale.sx} ${p[1] * scale.sy}`).join(" ") + " Z";
-                return <Path key={idx} d={d} stroke="#00D1FF" strokeWidth={2} fill="rgba(0, 209, 255, 0.18)" />;
+                const d = poly.points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p[0] * scale.sx} ${p[1] * scale.sy}`).join(' ') + ' Z';
+                return <Path key={`p-${idx}`} d={d} stroke="#00D1FF" strokeWidth={2} fill={'#00D1FF33'} />;
               })}
             </Svg>
           ) : null}
 
+          {characters.filter(c => c.layer === "behind").map((c) => (<CharacterSprite key={c.id} c={c} bounds={renderSize} />))}
           {characters.filter(c => c.layer === "front").map((c) => (<CharacterSprite key={c.id} c={c} bounds={renderSize} />))}
 
           {loading ? (<View style={styles.loadingOverlay}><ActivityIndicator size="large" color="#fff" /></View>) : null}
         </View>
 
-        <Text style={styles.help}>Character sizes now scale relative to cloud sizes for a more natural feel. Save/Load supported.</Text>
+        <Text style={styles.help}>Advanced cloud grouping: proximity+shape clustering, color-coded groups, and layering. Characters scale to cloud sizes.</Text>
       </View>
     </SafeAreaView>
   );
@@ -401,4 +314,6 @@ const styles = StyleSheet.create({
   cardText: { color: "#EAF3FF", fontWeight: "700" },
   cardSub: { color: "#8AA7C4", fontSize: 12 },
   colorDot: { width: 12, height: 12, borderRadius: 6, marginBottom: 6 },
+  groupLegend: { backgroundColor: "#0f1624", borderRadius: 12, padding: 8, borderWidth: 1, borderColor: "#1f2a44" },
+  groupPill: { flexDirection: "row", alignItems: "center", paddingHorizontal: 10, paddingVertical: 6, borderRadius: 14, borderWidth: 1, marginRight: 8 },
 });

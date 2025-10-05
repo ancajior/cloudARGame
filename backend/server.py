@@ -46,6 +46,14 @@ class StatusCheckCreate(BaseModel):
 class Polygon(BaseModel):
     points: List[List[int]]  # [[x,y], ...]
 
+class Group(BaseModel):
+    id: int
+    color: str
+    layer: int
+    polygon: Polygon
+    box: List[int]  # [x,y,w,h]
+    members: List[int]  # indices of member polygons
+
 class SegmentRequest(BaseModel):
     image_base64: str
     min_area: Optional[int] = 1200  # filter tiny blobs
@@ -55,6 +63,7 @@ class SegmentResponse(BaseModel):
     height: int
     polygons: List[Polygon]
     boxes: List[List[int]]  # [x, y, w, h]
+    groups: Optional[List[Group]] = None  # advanced grouping output
 
 class CloudSaveRequest(BaseModel):
     image_base64: str
@@ -114,6 +123,11 @@ def _segment_clouds(img_bgr, min_area: int = 1200):
     polygons = []
     boxes = []
 
+    # collect features for grouping
+    centers = []
+    areas = []
+    aspects = []
+
     for cnt in contours:
         area = cv2.contourArea(cnt)
         if area < max(50, min_area):
@@ -126,18 +140,128 @@ def _segment_clouds(img_bgr, min_area: int = 1200):
         x, y, bw, bh = cv2.boundingRect(cnt)
         polygons.append({"points": pts})
         boxes.append([int(x), int(y), int(bw), int(bh)])
+        cx, cy = x + bw / 2.0, y + bh / 2.0
+        centers.append((cx, cy))
+        areas.append(max(1.0, float(area)))
+        aspects.append(bw / max(1.0, float(bh)))
 
     # Sort by area (desc) for consistency
-    boxes_sorted = sorted(boxes, key=lambda b: b[2] * b[3], reverse=True)
-    # keep polygons order consistent with boxes by simple heuristic (bounding box match)
-    # For simplicity we won't reorder polygons since draw order doesn't matter much in v1
+    boxes_sorted_idx = list(range(len(boxes)))
+    boxes_sorted_idx.sort(key=lambda i: boxes[i][2] * boxes[i][3], reverse=True)
+    boxes = [boxes[i] for i in boxes_sorted_idx]
+    polygons = [polygons[i] for i in boxes_sorted_idx]
+    centers = [centers[i] for i in boxes_sorted_idx]
+    areas = [areas[i] for i in boxes_sorted_idx]
+    aspects = [aspects[i] for i in boxes_sorted_idx]
+
+    groups = _group_clouds(w, h, centers, areas, aspects, polygons, boxes)
 
     return {
         "width": int(w),
         "height": int(h),
         "polygons": polygons,
-        "boxes": boxes_sorted,
+        "boxes": boxes,
+        "groups": groups,
     }
+
+
+def _group_clouds(img_w: int, img_h: int, centers, areas, aspects, polygons, boxes) -> List[Dict]:
+    # Graph-based grouping by proximity and shape similarity
+    n = len(boxes)
+    if n == 0:
+        return []
+    diag = float(np.hypot(img_w, img_h))
+    dist_thresh = 0.18 * diag  # proximity threshold
+
+    # shape similarity thresholds
+    def shape_sim(i, j):
+        a_ratio = max(areas[i], areas[j]) / max(1e-6, min(areas[i], areas[j]))
+        aspect_diff = abs(aspects[i] - aspects[j])
+        return (a_ratio < 8.0) and (aspect_diff < 1.2)
+
+    # union-find
+    parent = list(range(n))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(x, y):
+        rx, ry = find(x), find(y)
+        if rx != ry:
+            parent[ry] = rx
+
+    # connect nodes based on criteria
+    for i in range(n):
+        cx1, cy1 = centers[i]
+        for j in range(i + 1, n):
+            cx2, cy2 = centers[j]
+            d = np.hypot(cx1 - cx2, cy1 - cy2)
+            if d < dist_thresh and shape_sim(i, j):
+                union(i, j)
+
+    # collect components
+    comp: Dict[int, List[int]] = {}
+    for i in range(n):
+        r = find(i)
+        comp.setdefault(r, []).append(i)
+
+    # generate group polygons via convex hull on all member points
+    palette = [
+        "#60A5FA", "#F59E0B", "#10B981", "#F43F5E", "#8B5CF6",
+        "#22D3EE", "#84CC16", "#FB7185", "#A78BFA", "#FBBF24",
+    ]
+
+    groups: List[Group] = []
+    comps = list(comp.values())
+
+    # sort groups by average y to assign layers (top clouds farther layer)
+    comps.sort(key=lambda idxs: float(np.mean([centers[k][1] for k in idxs])))
+
+    for gi, idxs in enumerate(comps):
+        all_pts = []
+        # bounding box of group
+        xs = []
+        ys = []
+        ws = []
+        hs = []
+        for k in idxs:
+            # Recreate dense contour from polygon approx by treating vertices as points
+            for p in polygons[k]["points"]:
+                all_pts.append([[p[0], p[1]]])
+            x, y, bw, bh = boxes[k]
+            xs.append(x)
+            ys.append(y)
+            ws.append(bw)
+            hs.append(bh)
+        if len(all_pts) < 3:
+            # fallback: use member box rectangle
+            x = int(np.min(xs)); y = int(np.min(ys))
+            bw = int(np.max([x + w for x, w in zip(xs, ws)]) - x)
+            bh = int(np.max([y + h for y, h in zip(ys, hs)]) - y)
+            hull_pts = [[x, y], [x + bw, y], [x + bw, y + bh], [x, y + bh]]
+        else:
+            cnt = np.array(all_pts, dtype=np.int32)
+            hull = cv2.convexHull(cnt)
+            hull_pts = [[int(pt[0][0]), int(pt[0][1])] for pt in hull]
+
+        # group box
+        gx = int(np.min([p[0] for p in hull_pts])); gy = int(np.min([p[1] for p in hull_pts]))
+        gw = int(np.max([p[0] for p in hull_pts]) - gx); gh = int(np.max([p[1] for p in hull_pts]) - gy)
+        color = palette[gi % len(palette)]
+        group = Group(
+            id=gi,
+            color=color,
+            layer=gi,  # ascending layer index
+            polygon=Polygon(points=hull_pts),
+            box=[gx, gy, gw, gh],
+            members=idxs,
+        )
+        groups.append(group)
+
+    return [g.model_dump() for g in groups]
 
 
 # Routes
