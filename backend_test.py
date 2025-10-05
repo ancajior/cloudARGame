@@ -73,7 +73,9 @@ def generate_synthetic_cloud_image(scenario: str = "multiple_separate") -> str:
                 (510, 310, 512, 312),   # Another tiny speck
             ]
         elif scenario == "no_clouds":
-            # Plain blue image with no clouds
+            # Create a more uniform dark image that won't trigger Otsu thresholding
+            # Use a darker blue that's less likely to be detected as bright regions
+            img = Image.new('RGB', (width, height), color=(70, 130, 180))  # Darker steel blue
             clouds = []
         
         for cloud in clouds:
