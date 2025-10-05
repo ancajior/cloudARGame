@@ -64,6 +64,7 @@ class Group(BaseModel):
 class SegmentRequest(BaseModel):
     image_base64: str
     min_area: Optional[int] = 1200  # filter tiny blobs
+    sensitivity: Optional[str] = "normal"  # tiny|normal|aggressive
 
 class SegmentResponse(BaseModel):
     width: int
@@ -82,6 +83,20 @@ class CloudDoc(BaseModel):
     image_base64: str
     polygons: List[Polygon]
     meta: Optional[Dict] = None
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+# Character Library Models
+class CharacterPart(BaseModel):
+    type: str  # circle|ellipse|rect|path
+    props: Dict[str, Any]
+
+class CharacterConfig(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    name: str
+    kind: str  # personality
+    default_size: int = 24
+    color: str = "#FFFFFF"
+    parts: List[CharacterPart] = []
     created_at: datetime = Field(default_factory=datetime.utcnow)
 
 
@@ -112,7 +127,7 @@ def _decode_base64_image_to_bgr(image_base64: str):
     return img
 
 
-def _segment_clouds(img_bgr, min_area: int = 1200):
+def _segment_clouds(img_bgr, min_area: int = 1200, sensitivity: str = "normal"):
     # Convert to grayscale and threshold using Otsu; clouds ~ bright regions
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
@@ -136,9 +151,15 @@ def _segment_clouds(img_bgr, min_area: int = 1200):
     aspects = []
     perimeters = []
 
+    # Sensitivity affects min area pre-filter
+    if sensitivity == "tiny":
+        min_area = max(30, int(min_area * 0.2))
+    elif sensitivity == "aggressive":
+        min_area = max(40, int(min_area * 0.5))
+
     for cnt in contours:
         area = cv2.contourArea(cnt)
-        if area < max(50, min_area):
+        if area < max(30, min_area):
             continue
         # Approximate polygon
         peri = cv2.arcLength(cnt, True)
@@ -164,7 +185,7 @@ def _segment_clouds(img_bgr, min_area: int = 1200):
     aspects = [aspects[i] for i in boxes_sorted_idx]
     perimeters = [perimeters[i] for i in boxes_sorted_idx]
 
-    groups = _group_clouds_dbscan_with_meta(w, h, centers, areas, aspects, perimeters, polygons, boxes)
+    groups = _group_clouds_dbscan_with_meta(w, h, centers, areas, aspects, perimeters, polygons, boxes, sensitivity)
 
     return {
         "width": int(w),
@@ -176,7 +197,6 @@ def _segment_clouds(img_bgr, min_area: int = 1200):
 
 
 def _pca_orientation(points: np.ndarray) -> float:
-    # points: Nx2 array
     pts = points.astype(np.float32)
     mean = np.mean(pts, axis=0)
     centered = pts - mean
@@ -194,19 +214,13 @@ def _pca_orientation(points: np.ndarray) -> float:
 
 def _shape_metrics(hull_pts: List[List[int]], members_idx: List[int], boxes: List[List[int]], areas: List[float], perimeters: List[float]):
     hull = np.array(hull_pts, dtype=np.int32)
-    # Approx area of hull polygon
     hull_area = cv2.contourArea(hull)
-    # member areas sum (approx from bbox area scale factor)
     member_area_sum = float(np.sum([areas[i] for i in members_idx]))
     solidity = (member_area_sum / max(1e-6, hull_area)) if hull_area > 0 else 0.0
-    # bbox extent
     gx = int(np.min([p[0] for p in hull_pts])); gy = int(np.min([p[1] for p in hull_pts]))
     gw = int(np.max([p[0] for p in hull_pts]) - gx); gh = int(np.max([p[1] for p in hull_pts]) - gy)
-    extent = (member_area_sum / max(1.0, float(gw * gh))) if gw * gh > 0 else 0.0
-    # compactness (perimeter^2 / (4πA)) smaller ~ circle
     peri_sum = float(np.sum([perimeters[i] for i in members_idx]))
     compactness = (peri_sum ** 2) / (4.0 * np.pi * max(1.0, member_area_sum))
-    # eccentricity from PCA on hull
     pts_arr = np.array(hull_pts, dtype=np.float32)
     angle = _pca_orientation(pts_arr)
     centered = pts_arr - np.mean(pts_arr, axis=0)
@@ -218,7 +232,7 @@ def _shape_metrics(hull_pts: List[List[int]], members_idx: List[int], boxes: Lis
         eccentricity = float(np.sqrt(max(eigvals)) / np.sqrt(max(1e-6, min(eigvals))))
     return {
         "solidity": float(solidity),
-        "extent": float(extent),
+        "extent": float(member_area_sum / max(1.0, float(gw * gh))) if gw * gh > 0 else 0.0,
         "compactness": float(compactness),
         "angle": float(angle),
         "eccentricity": float(eccentricity),
@@ -233,74 +247,68 @@ def _classify_group(img_w: int, img_h: int, hull_pts: List[List[int]], members_i
     angle_abs = abs(m["angle"])  # 0 ~ horizontal
     members = [boxes[i] for i in members_idx]
 
-    # Ladder detection: multiple small boxes stacked vertically with small x variance
+    # Ladder detection
     if len(members) >= 3:
         xs = [b[0] + b[2] / 2.0 for b in members]
         ys = [b[1] + b[3] / 2.0 for b in members]
         x_var = np.std(xs) / max(1.0, gw)
         y_span = (max(ys) - min(ys)) / max(1.0, gh)
         if aspect < 0.8 and y_span > 0.6 and x_var < 0.15:
-            return {"type": "ladder", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": None}
+            rail = {"p1": [gx + gw * 0.5, gy + gh - 4], "p2": [gx + gw * 0.5, gy + 4]}
+            return {"type": "ladder", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": rail}
 
-    # Platform / runway
-    if aspect >= 2.4 and angle_abs <= 15 and m["solidity"] >= 0.65:
+    if aspect >= 2.6 and angle_abs <= 12 and m["solidity"] >= 0.62:
         rail = {"p1": [gx + 4, gy + gh * 0.5], "p2": [gx + gw - 4, gy + gh * 0.5]}
         return {"type": "platform", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": rail}
 
-    # Slide
-    if aspect >= 1.8 and 15 < angle_abs <= 60:
+    if aspect >= 1.8 and 12 < angle_abs <= 60:
         rail = {"p1": [gx + 4, gy + 4], "p2": [gx + gw - 4, gy + gh - 4]}
         if m["angle"] < 0:
             rail = {"p1": [gx + gw - 4, gy + 4], "p2": [gx + 4, gy + gh - 4]}
         return {"type": "slide", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": rail}
 
-    # Bridge (long, thin, low solidity)
-    if aspect >= 3.2 and m["solidity"] < 0.6 and angle_abs <= 20:
+    if aspect >= 3.2 and m["solidity"] < 0.6 and angle_abs <= 18:
         rail = {"p1": [gx + 6, gy + gh * 0.5], "p2": [gx + gw - 6, gy + gh * 0.5]}
         return {"type": "bridge", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": rail}
 
-    # Tower / pillar
     if aspect < 0.7 and gh > gw:
         return {"type": "pillar", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": None}
 
-    # Dome hideout (large area coverage)
     if (gw * gh) >= (0.06 * img_w * img_h) and m["solidity"] >= 0.65 and aspect < 1.6:
         return {"type": "hideout", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": None}
 
-    # Tree-like (many members, moderate solidity, tall-ish)
     if len(members_idx) >= 4 and m["solidity"] < 0.7 and aspect < 1.2:
         return {"type": "tree", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": None}
 
-    # Ship (elongated moderate, medium solidity)
-    if 2.0 <= aspect < 4.0 and 0.55 <= m["solidity"] <= 0.85 and angle_abs <= 20:
+    if 2.0 <= aspect < 4.0 and 0.55 <= m["solidity"] <= 0.85 and angle_abs <= 18:
         return {"type": "ship", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": None}
 
-    # Whale (rounded elongated, compactness modest)
     if 1.4 <= m["eccentricity"] <= 3.2 and 1.2 <= m["compactness"] <= 3.5:
         return {"type": "whale", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": None}
 
-    # Castle (many members, complex hull)
     if len(members_idx) >= 5 and m["compactness"] >= 3.8:
         return {"type": "castle", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": None}
 
-    # Mountain (triangular-ish: few vertices and tall)
     if aspect < 1.0 and len(hull_pts) <= 6 and gh > gw:
         return {"type": "mountain", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": None}
 
-    # River (wispy horizontal, low solidity)
     if aspect >= 2.0 and m["solidity"] < 0.5 and angle_abs <= 15:
         rail = {"p1": [gx + 6, gy + gh * 0.5], "p2": [gx + gw - 6, gy + gh * 0.5]}
         return {"type": "river", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": rail}
 
-    # Default blob
     return {"type": "blob", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": None}
 
 
-def _dbscan_dynamic(labels_space: np.ndarray, max_groups: int = 50):
+def _dbscan_dynamic(labels_space: np.ndarray, max_groups: int = 50, sensitivity: str = "normal"):
     if DBSCAN is None:
         return None
-    # try smaller eps first to create many clusters, pick the result with group count <= max_groups but as high as possible
-    eps_candidates = [0.4, 0.6, 0.8, 1.0, 1.2]
+    if sensitivity == "tiny":
+        eps_candidates = [0.3, 0.4, 0.6, 0.8, 1.0, 1.2]
+    elif sensitivity == "aggressive":
+        eps_candidates = [0.6, 0.8, 1.0, 1.2, 1.4]
+    else:
+        eps_candidates = [0.4, 0.6, 0.8, 1.0, 1.2]
+
     best = None
     best_count = -1
     for eps in eps_candidates:
@@ -310,20 +318,18 @@ def _dbscan_dynamic(labels_space: np.ndarray, max_groups: int = 50):
         if c <= max_groups and c > best_count:
             best = labels
             best_count = c
-        # perfect match
         if c == max_groups:
             break
     return best
 
 
-def _group_clouds_dbscan_with_meta(img_w: int, img_h: int, centers, areas, aspects, perimeters, polygons, boxes) -> List[Dict]:
+def _group_clouds_dbscan_with_meta(img_w: int, img_h: int, centers, areas, aspects, perimeters, polygons, boxes, sensitivity: str = "normal") -> List[Dict]:
     n = len(boxes)
     if n == 0:
         return []
     if DBSCAN is None:
         return []
 
-    # Build standardized features
     cx = np.array([c[0] / float(img_w) for c in centers])
     cy = np.array([c[1] / float(img_h) for c in centers])
     area_arr = np.array(areas)
@@ -333,14 +339,14 @@ def _group_clouds_dbscan_with_meta(img_w: int, img_h: int, centers, areas, aspec
     def z(v: np.ndarray):
         mu = float(np.mean(v)); sd = float(np.std(v)); return (v - mu) / (sd + 1e-6)
 
-    fx, fy, floga, faspect = 2.2 * z(cx), 2.2 * z(cy), 0.7 * z(loga), 0.7 * z(aspect_arr)
+    # Slightly higher spatial weight, minor tuning
+    fx, fy, floga, faspect = 2.3 * z(cx), 2.3 * z(cy), 0.7 * z(loga), 0.7 * z(aspect_arr)
     W = np.stack([fx, fy, floga, faspect], axis=1)
 
-    labels = _dbscan_dynamic(W, max_groups=min(50, n))
+    labels = _dbscan_dynamic(W, max_groups=min(50, n), sensitivity=sensitivity)
     if labels is None:
         labels = DBSCAN(eps=1.0, min_samples=1).fit(W).labels_
 
-    # Assemble groups by label
     label_to_indices: Dict[int, List[int]] = {}
     for idx, lab in enumerate(labels):
         label_to_indices.setdefault(int(lab), []).append(idx)
@@ -358,7 +364,6 @@ def _group_clouds_dbscan_with_meta(img_w: int, img_h: int, centers, areas, aspec
         "#B39DDB", "#FFAB91", "#9FA8DA", "#E6EE9C", "#80DEEA",
     ]
 
-    # Build group outputs
     comps = list(label_to_indices.values())
     comps.sort(key=lambda idxs: float(np.mean([centers[k][1] for k in idxs])))
 
@@ -381,10 +386,8 @@ def _group_clouds_dbscan_with_meta(img_w: int, img_h: int, centers, areas, aspec
             hull = cv2.convexHull(cnt)
             hull_pts = [[int(pt[0][0]), int(pt[0][1])] for pt in hull]
 
-        # classify with richer mapping
         meta = _classify_group(img_w, img_h, hull_pts, idxs, boxes, areas, aspects, perimeters)
 
-        # group box
         gx = int(np.min([p[0] for p in hull_pts])); gy = int(np.min([p[1] for p in hull_pts]))
         gw = int(np.max([p[0] for p in hull_pts]) - gx); gh = int(np.max([p[1] for p in hull_pts]) - gy)
         color = palette[gi % len(palette)]
@@ -425,7 +428,7 @@ async def get_status_checks():
 @api_router.post("/clouds/segment", response_model=SegmentResponse)
 async def segment_clouds(payload: SegmentRequest):
     img = _decode_base64_image_to_bgr(payload.image_base64)
-    result = _segment_clouds(img, min_area=payload.min_area or 1200)
+    result = _segment_clouds(img, min_area=payload.min_area or 1200, sensitivity=(payload.sensitivity or "normal"))
     return SegmentResponse(**result)
 
 
