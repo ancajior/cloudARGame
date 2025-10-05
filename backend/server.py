@@ -6,7 +6,7 @@ import os
 import logging
 from pathlib import Path
 from pydantic import BaseModel, Field
-from typing import List, Optional, Dict
+from typing import List, Optional, Dict, Any
 import uuid
 from datetime import datetime
 import base64
@@ -21,7 +21,7 @@ except Exception:  # pragma: no cover - handled at runtime
 # DBSCAN for clustering
 try:
     from sklearn.cluster import DBSCAN  # type: ignore
-except Exception:
+except Exception:  # pragma: no cover
     DBSCAN = None
 
 ROOT_DIR = Path(__file__).parent
@@ -59,6 +59,7 @@ class Group(BaseModel):
     polygon: Polygon
     box: List[int]  # [x,y,w,h]
     members: List[int]  # indices of member polygons
+    meta: Optional[Dict[str, Any]] = None
 
 class SegmentRequest(BaseModel):
     image_base64: str
@@ -81,6 +82,20 @@ class CloudDoc(BaseModel):
     image_base64: str
     polygons: List[Polygon]
     meta: Optional[Dict] = None
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+# Character Library Models
+class CharacterPart(BaseModel):
+    type: str  # circle|ellipse|rect|path
+    props: Dict[str, Any]
+
+class CharacterConfig(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    name: str
+    kind: str  # personality
+    default_size: int = 24
+    color: str = "#FFFFFF"
+    parts: List[CharacterPart] = []
     created_at: datetime = Field(default_factory=datetime.utcnow)
 
 
@@ -160,7 +175,7 @@ def _segment_clouds(img_bgr, min_area: int = 1200):
     areas = [areas[i] for i in boxes_sorted_idx]
     aspects = [aspects[i] for i in boxes_sorted_idx]
 
-    groups = _group_clouds_dbscan(w, h, centers, areas, aspects, polygons, boxes)
+    groups = _group_clouds_dbscan_with_meta(w, h, centers, areas, aspects, polygons, boxes)
 
     return {
         "width": int(w),
@@ -171,66 +186,54 @@ def _segment_clouds(img_bgr, min_area: int = 1200):
     }
 
 
-def _group_clouds_dbscan(img_w: int, img_h: int, centers, areas, aspects, polygons, boxes) -> List[Dict]:
-    """Group clouds using DBSCAN over standardized features.
-    Features: [cx_norm, cy_norm, log_area_norm, aspect_norm]
-    Proximity dominates via feature weighting; min_samples=1 to avoid noise label.
-    """
+def _pca_orientation(points: np.ndarray) -> float:
+    # points: Nx2 array
+    pts = points.astype(np.float32)
+    # center
+    mean = np.mean(pts, axis=0)
+    centered = pts - mean
+    cov = np.cov(centered.T)
+    # eigenvectors
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    # principal component is eigenvector of largest eigenvalue
+    idx = np.argmax(eigvals)
+    v = eigvecs[:, idx]
+    angle = np.degrees(np.arctan2(v[1], v[0]))  # -180..180
+    # normalize to -90..90
+    if angle < -90:
+        angle += 180
+    if angle > 90:
+        angle -= 180
+    return float(angle)
+
+
+def _group_clouds_dbscan_with_meta(img_w: int, img_h: int, centers, areas, aspects, polygons, boxes) -> List[Dict]:
     n = len(boxes)
     if n == 0:
         return []
     if DBSCAN is None:
-        # Fallback: single group containing all
-        return [
-            Group(
-                id=0,
-                color="#60A5FA",
-                layer=0,
-                polygon=Polygon(points=[[0, 0], [img_w, 0], [img_w, img_h], [0, img_h]]),
-                box=[0, 0, img_w, img_h],
-                members=list(range(n)),
-            ).model_dump()
-        ]
+        return []
 
-    # Build feature matrix
+    # Build standardized features
     cx = np.array([c[0] / float(img_w) for c in centers])
     cy = np.array([c[1] / float(img_h) for c in centers])
     area_arr = np.array(areas)
     loga = np.log(area_arr + 1.0)
-    # normalize aspect by clipping extremes then scaling
-    aspect_arr = np.array(aspects)
-    aspect_arr = np.clip(aspect_arr, 0.2, 5.0)
+    aspect_arr = np.clip(np.array(aspects), 0.2, 5.0)
 
-    # standardize each feature (z-score) to equalize scale
     def z(v: np.ndarray):
-        mu = float(np.mean(v))
-        sd = float(np.std(v))
-        return (v - mu) / (sd + 1e-6)
+        mu = float(np.mean(v)); sd = float(np.std(v)); return (v - mu) / (sd + 1e-6)
 
-    fx = z(cx)
-    fy = z(cy)
-    floga = z(loga)
-    faspect = z(aspect_arr)
+    fx, fy, floga, faspect = 2.0 * z(cx), 2.0 * z(cy), 0.7 * z(loga), 0.7 * z(aspect_arr)
+    W = np.stack([fx, fy, floga, faspect], axis=1)
 
-    # weight spatial more than shape
-    W = np.stack([
-        2.0 * fx,
-        2.0 * fy,
-        0.7 * floga,
-        0.7 * faspect,
-    ], axis=1)
-
-    # Tune eps empirically for z-scored space. Higher -> more merging
-    # With spatial weights 2.0, eps ~ 1.6 groups nearby clouds conservatively
     clustering = DBSCAN(eps=1.6, min_samples=1).fit(W)
     labels = clustering.labels_
 
-    # Assemble groups by label
     label_to_indices: Dict[int, List[int]] = {}
     for idx, lab in enumerate(labels):
         label_to_indices.setdefault(int(lab), []).append(idx)
 
-    # Sort groups by average y (layering), generate convex hulls and group boxes
     palette = [
         "#60A5FA", "#F59E0B", "#10B981", "#F43F5E", "#8B5CF6",
         "#22D3EE", "#84CC16", "#FB7185", "#A78BFA", "#FBBF24",
@@ -238,6 +241,7 @@ def _group_clouds_dbscan(img_w: int, img_h: int, centers, areas, aspects, polygo
 
     groups: List[Group] = []
     comps = list(label_to_indices.values())
+    # sort by average y for layering
     comps.sort(key=lambda idxs: float(np.mean([centers[k][1] for k in idxs])))
 
     for gi, idxs in enumerate(comps):
@@ -245,9 +249,10 @@ def _group_clouds_dbscan(img_w: int, img_h: int, centers, areas, aspects, polygo
         xs, ys, ws, hs = [], [], [], []
         for k in idxs:
             for p in polygons[k]["points"]:
-                all_pts.append([[p[0], p[1]]])
+                all_pts.append([p[0], p[1]])
             x, y, bw, bh = boxes[k]
             xs.append(x); ys.append(y); ws.append(bw); hs.append(bh)
+
         if len(all_pts) < 3:
             x = int(np.min(xs)); y = int(np.min(ys))
             bw = int(np.max([x + w for x, w in zip(xs, ws)]) - x)
@@ -260,6 +265,37 @@ def _group_clouds_dbscan(img_w: int, img_h: int, centers, areas, aspects, polygo
 
         gx = int(np.min([p[0] for p in hull_pts])); gy = int(np.min([p[1] for p in hull_pts]))
         gw = int(np.max([p[0] for p in hull_pts]) - gx); gh = int(np.max([p[1] for p in hull_pts]) - gy)
+
+        # classify structure
+        aspect = (gw / max(1.0, float(gh))) if gh > 0 else 999.0
+        pts_arr = np.array(hull_pts, dtype=np.float32)
+        angle = _pca_orientation(pts_arr)  # -90..90 (0 ~ horizontal)
+        angle_abs = abs(angle)
+        # heuristics
+        if aspect >= 2.2 and angle_abs <= 15:
+            stype = "platform"  # trampoline-like
+            # rail left-right along center
+            rail = {
+                "p1": [gx + 4, gy + gh * 0.5],
+                "p2": [gx + gw - 4, gy + gh * 0.5],
+            }
+        elif aspect >= 2.0 and 15 < angle_abs <= 60:
+            stype = "slide"
+            # rail from top-most projected end to other end
+            if angle >= 0:
+                rail = {"p1": [gx + 4, gy + 4], "p2": [gx + gw - 4, gy + gh - 4]}
+            else:
+                rail = {"p1": [gx + gw - 4, gy + 4], "p2": [gx + 4, gy + gh - 4]}
+        elif aspect < 0.7:
+            stype = "pillar"
+            rail = None
+        elif gw * gh >= (0.06 * img_w * img_h):
+            stype = "hideout"
+            rail = None
+        else:
+            stype = "blob"
+            rail = None
+
         color = palette[gi % len(palette)]
         group = Group(
             id=gi,
@@ -268,6 +304,13 @@ def _group_clouds_dbscan(img_w: int, img_h: int, centers, areas, aspects, polygo
             polygon=Polygon(points=hull_pts),
             box=[gx, gy, gw, gh],
             members=idxs,
+            meta={
+                "type": stype,
+                "angle": angle,
+                "aspect": aspect,
+                "center": [gx + gw / 2.0, gy + gh / 2.0],
+                "rail": rail,
+            },
         )
         groups.append(group)
 
@@ -324,6 +367,40 @@ async def get_cloud(doc_id: str):
     if not doc:
         raise HTTPException(status_code=404, detail="Not found")
     return CloudDoc(**doc)
+
+
+# Character Library CRUD
+@api_router.post("/characters", response_model=CharacterConfig)
+async def create_character(cfg: CharacterConfig):
+    await db.character_library.insert_one(cfg.model_dump())
+    return cfg
+
+
+@api_router.get("/characters", response_model=List[CharacterConfig])
+async def list_characters():
+    docs = await db.character_library.find().sort("created_at", -1).to_list(200)
+    return [CharacterConfig(**d) for d in docs]
+
+
+@api_router.get("/characters/{cid}", response_model=CharacterConfig)
+async def get_character(cid: str):
+    doc = await db.character_library.find_one({"id": cid})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Not found")
+    return CharacterConfig(**doc)
+
+
+@api_router.put("/characters/{cid}", response_model=CharacterConfig)
+async def update_character(cid: str, cfg: CharacterConfig):
+    cfg.id = cid
+    await db.character_library.update_one({"id": cid}, {"$set": cfg.model_dump()}, upsert=True)
+    return cfg
+
+
+@api_router.delete("/characters/{cid}")
+async def delete_character(cid: str):
+    await db.character_library.delete_one({"id": cid})
+    return {"deleted": True}
 
 
 # Include the router in the main app
