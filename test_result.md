@@ -100,6 +100,19 @@
 
 #====================================================================================================
 # Testing Data - Main Agent and testing sub agent both should log testing data below this section
+backend:
+  - task: "Cloud grouping with DBSCAN"
+    implemented: true
+    working: "NA"
+    file: "/app/backend/server.py"
+    stuck_count: 0
+    priority: "high"
+    needs_retesting: true
+    status_history:
+      - working: "NA"
+        agent: "main"
+        comment: "Replaced proximity/shape union-find with sklearn DBSCAN-based grouping, standardizing features (center, log-area, aspect). Returns color-coded groups with convex hulls and layer order."
+
 user_problem_statement: Build an Android Expo app to capture cloud images, detect playful characters/cloud regions, and animate interactions.
 backend:
   - task: "/api/clouds/segment endpoint"
