@@ -94,6 +94,143 @@ def generate_synthetic_cloud_image(scenario: str = "multiple_separate") -> str:
         log_test(f"Generate {scenario} Image", False, f"Failed to generate image: {str(e)}")
         return ""
 
+def test_dbscan_grouping(image_base64: str, scenario: str, expected_groups: int = None) -> Dict[str, Any]:
+    """Test DBSCAN grouping functionality with specific scenarios"""
+    import time
+    
+    try:
+        start_time = time.time()
+        payload = {"image_base64": image_base64}
+        response = requests.post(f"{BASE_URL}/clouds/segment", json=payload, timeout=30)
+        end_time = time.time()
+        
+        response_time = end_time - start_time
+        
+        # Check response time < 2s
+        if response_time >= 2.0:
+            log_test(f"DBSCAN {scenario} Response Time", False, f"Response took {response_time:.2f}s, expected < 2s")
+        else:
+            log_test(f"DBSCAN {scenario} Response Time", True, f"Response took {response_time:.2f}s")
+        
+        if response.status_code != 200:
+            log_test(f"DBSCAN {scenario} Status", False, f"Expected 200, got {response.status_code}", 
+                    {"response_text": response.text})
+            return {}
+        
+        log_test(f"DBSCAN {scenario} Status", True, "Returned 200 OK")
+        
+        # Parse JSON response
+        try:
+            data = response.json()
+        except Exception as e:
+            log_test(f"DBSCAN {scenario} JSON", False, f"Invalid JSON response: {str(e)}")
+            return {}
+        
+        # Validate required fields including groups
+        required_fields = ["width", "height", "polygons", "boxes", "groups"]
+        missing_fields = [field for field in required_fields if field not in data]
+        
+        if missing_fields:
+            log_test(f"DBSCAN {scenario} Schema", False, f"Missing fields: {missing_fields}")
+            return {}
+        
+        log_test(f"DBSCAN {scenario} Schema", True, "All required fields present including groups")
+        
+        # Validate groups structure
+        groups = data.get("groups", [])
+        if not isinstance(groups, list):
+            log_test(f"DBSCAN {scenario} Groups Type", False, "Groups must be a list")
+            return {}
+        
+        # Scenario-specific validations
+        if scenario == "multiple_separate" and expected_groups:
+            if len(groups) < expected_groups:
+                log_test(f"DBSCAN {scenario} Group Count", False, f"Expected >= {expected_groups} groups, got {len(groups)}")
+            else:
+                log_test(f"DBSCAN {scenario} Group Count", True, f"Found {len(groups)} groups (>= {expected_groups})")
+        
+        elif scenario == "two_nearby_one_distant":
+            if len(groups) != 2:
+                log_test(f"DBSCAN {scenario} Group Count", False, f"Expected 2 groups, got {len(groups)}")
+            else:
+                log_test(f"DBSCAN {scenario} Group Count", True, f"Found {len(groups)} groups as expected")
+        
+        elif scenario == "no_clouds":
+            if len(data["polygons"]) != 0 or len(data["boxes"]) != 0 or len(groups) != 0:
+                log_test(f"DBSCAN {scenario} Empty", False, "Expected empty polygons, boxes, and groups")
+            else:
+                log_test(f"DBSCAN {scenario} Empty", True, "Correctly returned empty arrays")
+        
+        # Validate each group structure
+        all_member_indices = set()
+        for i, group in enumerate(groups):
+            required_group_fields = ["id", "color", "layer", "polygon", "box", "members"]
+            missing_group_fields = [field for field in required_group_fields if field not in group]
+            
+            if missing_group_fields:
+                log_test(f"DBSCAN {scenario} Group {i} Schema", False, f"Missing fields: {missing_group_fields}")
+                continue
+            
+            # Validate color is hex
+            if not isinstance(group["color"], str) or not group["color"].startswith("#"):
+                log_test(f"DBSCAN {scenario} Group {i} Color", False, "Color must be hex string starting with #")
+                continue
+            
+            # Validate polygon has >= 3 points
+            polygon = group.get("polygon", {})
+            points = polygon.get("points", [])
+            if len(points) < 3:
+                log_test(f"DBSCAN {scenario} Group {i} Polygon", False, f"Polygon must have >= 3 points, got {len(points)}")
+                continue
+            
+            # Validate box format [x,y,w,h]
+            box = group.get("box", [])
+            if not isinstance(box, list) or len(box) != 4:
+                log_test(f"DBSCAN {scenario} Group {i} Box", False, "Box must be [x,y,w,h]")
+                continue
+            
+            # Validate members are within polygons length
+            members = group.get("members", [])
+            if not isinstance(members, list):
+                log_test(f"DBSCAN {scenario} Group {i} Members", False, "Members must be a list")
+                continue
+            
+            for member_idx in members:
+                if member_idx < 0 or member_idx >= len(data["polygons"]):
+                    log_test(f"DBSCAN {scenario} Group {i} Member Index", False, f"Member index {member_idx} out of range")
+                    continue
+                
+                if member_idx in all_member_indices:
+                    log_test(f"DBSCAN {scenario} Group {i} Member Unique", False, f"Member index {member_idx} appears in multiple groups")
+                    continue
+                
+                all_member_indices.add(member_idx)
+        
+        # Check that all member indices are unique across groups (partition of clouds)
+        total_polygons = len(data["polygons"])
+        if len(all_member_indices) == total_polygons and all_member_indices == set(range(total_polygons)):
+            log_test(f"DBSCAN {scenario} Member Partition", True, "All member indices are unique and form complete partition")
+        else:
+            log_test(f"DBSCAN {scenario} Member Partition", False, f"Member indices don't form complete partition: {all_member_indices} vs {set(range(total_polygons))}")
+        
+        # Check layer ordering (sorted by average y ascending)
+        if len(groups) > 1:
+            layers = [group["layer"] for group in groups]
+            if layers == sorted(layers):
+                log_test(f"DBSCAN {scenario} Layer Order", True, "Layers are properly ordered")
+            else:
+                log_test(f"DBSCAN {scenario} Layer Order", False, f"Layers not ordered: {layers}")
+        
+        log_test(f"DBSCAN {scenario} Overall", True, f"Successfully validated {len(groups)} groups with proper structure")
+        return data
+        
+    except requests.exceptions.RequestException as e:
+        log_test(f"DBSCAN {scenario} Request", False, f"Request failed: {str(e)}")
+        return {}
+    except Exception as e:
+        log_test(f"DBSCAN {scenario} General", False, f"Unexpected error: {str(e)}")
+        return {}
+
 def test_segment_endpoint(image_base64: str) -> Dict[str, Any]:
     """Test the /api/clouds/segment endpoint"""
     try:
