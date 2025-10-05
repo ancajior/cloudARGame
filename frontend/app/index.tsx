@@ -134,18 +134,17 @@ const CharacterSprite: React.FC<{ c: Character; bounds: { w: number; h: number }
   )
 };
 
-// 3D Cloud scene overlay
+// 3D Cloud scene overlay with richer Roblox-like structures
 const Cloud3DOverlay: React.FC<{ visible: boolean; segments: SegmentResponse | null; stage: { x: number; y: number; w: number; h: number } }>
 = ({ visible, segments, stage }) => {
   const rafRef = useRef<number | null>(null);
   const rendererRef = useRef<Renderer | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.OrthographicCamera | null>(null);
+  const animTargetsRef = useRef<{ mesh: THREE.Object3D; type: string }[]>([]);
 
   useEffect(() => {
-    return () => {
-      if (rafRef.current) cancelAnimationFrame(rafRef.current);
-    };
+    return () => { if (rafRef.current) cancelAnimationFrame(rafRef.current) };
   }, []);
 
   const onContextCreate = async (gl: any) => {
@@ -158,21 +157,38 @@ const Cloud3DOverlay: React.FC<{ visible: boolean; segments: SegmentResponse | n
     scene.background = null;
     sceneRef.current = scene;
 
-    // Orthographic camera matching stage space (0..w, 0..h) with Y-down mapping
+    // Ortho cam: X-right, Y-down (flip by setting top/bottom accordingly)
     const cam = new THREE.OrthographicCamera(0, stage.w, stage.h, 0, -1000, 1000);
-    cam.position.z = 10;
+    cam.position.z = 50;
     cameraRef.current = cam;
 
-    const ambient = new THREE.AmbientLight(0xffffff, 0.8);
+    // Lights
+    const ambient = new THREE.AmbientLight(0xffffff, 0.85);
     scene.add(ambient);
-    const dir = new THREE.DirectionalLight(0xffffff, 0.6);
-    dir.position.set(0, -1, 1);
+    const dir = new THREE.DirectionalLight(0xffffff, 0.55);
+    dir.position.set(0.5, -1, 1);
     scene.add(dir);
 
-    // Build meshes from groups
+    // Add subtle fog for dreamy sky vibe
+    scene.fog = new THREE.FogExp2(0xffffff, 0.0009);
+
     buildMeshes();
 
     const renderLoop = () => {
+      const time = Date.now() * 0.001;
+      // Simple animations: bounce platforms, slide shimmer
+      animTargetsRef.current.forEach(({ mesh, type }) => {
+        if (type === 'platform') {
+          const baseY = (mesh.userData.baseY ?? mesh.position.y);
+          mesh.userData.baseY = baseY;
+          mesh.position.y = baseY + Math.sin(time * 2.0) * 2.5; // trampoline bounce
+        } else if (type === 'slide') {
+          mesh.rotation.z += 0.0005; // slight shimmer
+        } else if (type === 'flag') {
+          mesh.rotation.z = Math.sin(time * 3.0) * 0.1;
+        }
+      });
+
       if (!rendererRef.current || !sceneRef.current || !cameraRef.current) return;
       rendererRef.current.render(sceneRef.current, cameraRef.current);
       gl.endFrameEXP();
@@ -183,12 +199,10 @@ const Cloud3DOverlay: React.FC<{ visible: boolean; segments: SegmentResponse | n
 
   const clearScene = () => {
     const scene = sceneRef.current; if (!scene) return;
-    // remove all meshes except lights
     const toRemove: THREE.Object3D[] = [];
-    scene.traverse((obj) => {
-      if ((obj as any).isMesh) toRemove.push(obj);
-    });
+    scene.traverse((obj) => { if ((obj as any).isMesh || (obj as any).isLine) toRemove.push(obj) });
     toRemove.forEach(obj => scene.remove(obj));
+    animTargetsRef.current = [];
   };
 
   const buildMeshes = () => {
@@ -203,48 +217,104 @@ const Cloud3DOverlay: React.FC<{ visible: boolean; segments: SegmentResponse | n
       const [x, y, w, h] = g.box;
       const cx = x * sx + (w * sx) / 2;
       const cy = y * sy + (h * sy) / 2;
-      const color = new THREE.Color(g.color);
+      const c3 = new THREE.Color(g.color);
 
-      let mesh: THREE.Mesh | null = null;
-      if (g.meta?.type === "platform") {
-        const geom = new THREE.BoxGeometry(w * sx, Math.max(6, h * sy * 0.12), 20);
-        const mat = new THREE.MeshStandardMaterial({ color, transparent: true, opacity: 0.75, metalness: 0.1, roughness: 0.8 });
-        mesh = new THREE.Mesh(geom, mat);
-        mesh.position.set(cx, cy, 0);
-      } else if (g.meta?.type === "slide") {
-        const geom = new THREE.BoxGeometry(w * sx, Math.max(6, h * sy * 0.1), 15);
-        const mat = new THREE.MeshStandardMaterial({ color, transparent: true, opacity: 0.75 });
-        mesh = new THREE.Mesh(geom, mat);
-        mesh.position.set(cx, cy, 0);
+      if (g.meta?.type === 'platform') {
+        const thickness = Math.max(6, h * sy * 0.12);
+        const board = new THREE.Mesh(
+          new THREE.BoxGeometry(w * sx, thickness, 24),
+          new THREE.MeshStandardMaterial({ color: c3, metalness: 0.15, roughness: 0.7, transparent: true, opacity: 0.9 })
+        );
+        board.position.set(cx, cy, 0);
+        scene.add(board);
+        animTargetsRef.current.push({ mesh: board, type: 'platform' });
+
+        // Guard rails
+        const railMat = new THREE.MeshStandardMaterial({ color: 0xffffff, metalness: 0.2, roughness: 0.4, opacity: 0.8, transparent: true });
+        const railH = Math.max(16, thickness * 2.0);
+        const railW = 4;
+        const leftRail = new THREE.Mesh(new THREE.BoxGeometry(railW, railH, 8), railMat);
+        const rightRail = new THREE.Mesh(new THREE.BoxGeometry(railW, railH, 8), railMat);
+        leftRail.position.set(cx - (w * sx) / 2 + railW, cy + railH / 2, 0);
+        rightRail.position.set(cx + (w * sx) / 2 - railW, cy + railH / 2, 0);
+        scene.add(leftRail); scene.add(rightRail);
+      } else if (g.meta?.type === 'slide') {
+        const length = Math.max(20, Math.hypot(w * sx, h * sy));
+        const width = Math.max(10, h * sy * 0.25);
+        const slide = new THREE.Mesh(
+          new THREE.BoxGeometry(length, width, 16),
+          new THREE.MeshStandardMaterial({ color: c3, transparent: true, opacity: 0.85 })
+        );
+        slide.position.set(cx, cy, 0);
         const rad = (g.meta?.angle || 0) * Math.PI / 180;
-        mesh.rotation.z = -rad; // invert to match Y-down
-      } else if (g.meta?.type === "pillar") {
-        const radius = Math.max(6, Math.min(w * sx, h * sy) * 0.2);
-        const geom = new THREE.CylinderGeometry(radius, radius, Math.max(30, h * sy), 16);
-        const mat = new THREE.MeshStandardMaterial({ color, transparent: true, opacity: 0.8 });
-        mesh = new THREE.Mesh(geom, mat);
-        mesh.position.set(cx, cy, 0);
-      } else if (g.meta?.type === "hideout") {
+        slide.rotation.z = -rad;
+        scene.add(slide);
+        animTargetsRef.current.push({ mesh: slide, type: 'slide' });
+
+        // Side rails for slide
+        const railMat = new THREE.MeshStandardMaterial({ color: 0xffffff, opacity: 0.8, transparent: true });
+        const rail1 = new THREE.Mesh(new THREE.BoxGeometry(length, 4, 6), railMat);
+        const rail2 = new THREE.Mesh(new THREE.BoxGeometry(length, 4, 6), railMat);
+        rail1.position.copy(slide.position); rail2.position.copy(slide.position);
+        rail1.rotation.z = slide.rotation.z; rail2.rotation.z = slide.rotation.z;
+        rail1.position.y += width / 2; rail2.position.y -= width / 2;
+        scene.add(rail1); scene.add(rail2);
+      } else if (g.meta?.type === 'pillar') {
+        // Tower: stacked cylinders + cone roof + flag
+        const radius = Math.max(8, Math.min(w * sx, h * sy) * 0.25);
+        const levels = Math.max(2, Math.floor((h * sy) / 30));
+        const levelH = Math.max(18, (h * sy) / levels);
+        for (let i = 0; i < levels; i++) {
+          const level = new THREE.Mesh(
+            new THREE.CylinderGeometry(radius, radius, levelH, 18),
+            new THREE.MeshStandardMaterial({ color: c3, roughness: 0.6, metalness: 0.05, opacity: 0.95, transparent: true })
+          );
+          level.position.set(cx, cy + (i - levels / 2 + 0.5) * levelH, 0);
+          scene.add(level);
+        }
+        // Roof
+        const roof = new THREE.Mesh(
+          new THREE.ConeGeometry(radius * 0.9, Math.max(20, levelH * 0.8), 18),
+          new THREE.MeshStandardMaterial({ color: 0xFDE047, roughness: 0.5, metalness: 0.2 })
+        );
+        roof.position.set(cx, cy + (levels / 2) * levelH + (levelH * 0.4), 0);
+        scene.add(roof);
+        // Flag
+        const flag = new THREE.Mesh(
+          new THREE.BoxGeometry(radius * 0.6, 6, 2),
+          new THREE.MeshStandardMaterial({ color: 0xF472B6 })
+        );
+        flag.position.set(cx + radius * 0.9, roof.position.y, 0);
+        scene.add(flag);
+        animTargetsRef.current.push({ mesh: flag, type: 'flag' });
+      } else if (g.meta?.type === 'hideout') {
         const r = Math.min(w * sx, h * sy) * 0.5;
-        const geom = new THREE.SphereGeometry(Math.max(12, r), 20, 12, 0, Math.PI * 2, 0, Math.PI / 2);
-        const mat = new THREE.MeshStandardMaterial({ color, transparent: true, opacity: 0.65 });
-        mesh = new THREE.Mesh(geom, mat);
-        mesh.position.set(cx, cy, 0);
+        const dome = new THREE.Mesh(
+          new THREE.SphereGeometry(Math.max(14, r), 24, 16, 0, Math.PI * 2, 0, Math.PI / 2),
+          new THREE.MeshStandardMaterial({ color: c3, opacity: 0.7, transparent: true })
+        );
+        dome.position.set(cx, cy, 0);
+        scene.add(dome);
+        // Entrance arc (simple black plane)
+        const door = new THREE.Mesh(
+          new THREE.PlaneGeometry(Math.max(12, r * 0.6), Math.max(14, r * 0.5)),
+          new THREE.MeshBasicMaterial({ color: 0x000000, opacity: 0.5, transparent: true })
+        );
+        door.position.set(cx, cy + Math.max(0, -r * 0.15), 8);
+        scene.add(door);
       } else {
-        const geom = new THREE.SphereGeometry(Math.max(8, Math.min(w * sx, h * sy) * 0.25), 16, 12);
-        const mat = new THREE.MeshStandardMaterial({ color, transparent: true, opacity: 0.6 });
-        mesh = new THREE.Mesh(geom, mat);
-        mesh.position.set(cx, cy, 0);
+        // Generic cloud orb
+        const orb = new THREE.Mesh(
+          new THREE.SphereGeometry(Math.max(10, Math.min(w * sx, h * sy) * 0.3), 18, 14),
+          new THREE.MeshStandardMaterial({ color: c3, opacity: 0.6, transparent: true })
+        );
+        orb.position.set(cx, cy, 0);
+        scene.add(orb);
       }
-      if (mesh) scene.add(mesh);
     });
   };
 
-  // Rebuild meshes when segments or stage change
-  useEffect(() => {
-    if (!rendererRef.current) return;
-    buildMeshes();
-  }, [segments, stage.w, stage.h]);
+  useEffect(() => { if (rendererRef.current) buildMeshes() }, [segments, stage.w, stage.h]);
 
   if (!visible) return null as any;
   return (
@@ -272,7 +342,7 @@ export default function Index() {
   const [showCharPanel, setShowCharPanel] = useState(false);
   const [showLibraryPanel, setShowLibraryPanel] = useState(false);
   const [showOutlines, setShowOutlines] = useState(true);
-  const [show3D, setShow3D] = useState(false);
+  const [show3D, setShow3D] = useState(true);
 
   const [desiredCounts, setDesiredCounts] = useState<Record<Personality, number>>({ shy: 1, adventurous: 1, courageous: 1, ferocious: 0 });
   const [selectedTemplateIds, setSelectedTemplateIds] = useState<string[]>([]);
@@ -335,13 +405,7 @@ export default function Index() {
         { type: "circle", props: { cx: 54, cy: 56, r: 3, fill: "#fff" } },
       ] },
     ];
-    try {
-      for (const p of presets) {
-        await fetch(`${EXPO_PUBLIC_BACKEND_URL}/api/characters`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(p) });
-      }
-      await loadLibrary();
-      Alert.alert("Library seeded", "Added magical sky creatures including a Princess.");
-    } catch (e: any) { Alert.alert("Seed failed", e?.message || "Unable to seed library.") }
+    try { for (const p of presets) { await fetch(`${EXPO_PUBLIC_BACKEND_URL}/api/characters`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(p) }) } await loadLibrary(); Alert.alert("Library seeded", "Added magical sky creatures including a Princess.") } catch (e: any) { Alert.alert("Seed failed", e?.message || "Unable to seed library.") }
   }, [loadLibrary]);
 
   const ensurePortrait = useCallback(async (asset: ImagePicker.ImagePickerAsset) => {
@@ -407,7 +471,7 @@ export default function Index() {
     if (kind === "adventurous") { const slide = groups.find(g => g.meta?.type === "slide"); if (slide) return slide; const platform = groups.find(g => g.meta?.type === "platform"); if (platform) return platform }
     if (kind === "shy") { const hideout = groups.find(g => g.meta?.type === "hideout"); if (hideout) return hideout }
     if (kind === "courageous") { return groups[Math.floor(groups.length / 2)] || groups[0] }
-    if (kind === "ferocious") { const sorted = [...groups].sort((a,b) => (a.box[2]*a.box[3]) < (b.box[2]*b[3]) ? 1 : -1); return sorted[0] }
+    if (kind === "ferocious") { const sorted = [...groups].sort((a,b) => (a.box[2]*a.box[3]) < (b.box[2]*b.box[3]) ? 1 : -1); return sorted[0] }
     return groups[0];
   }
 
@@ -449,7 +513,7 @@ export default function Index() {
     const primaryFoe = ferociousSpawns[0] || null;
     list.forEach((c) => { if (c.kind === "courageous" && primaryFoe) c.attractor = { x: primaryFoe.x, y: primaryFoe.y }; if (c.kind === "shy" && primaryFoe) c.avoid = { x: primaryFoe.x, y: primaryFoe.y } });
 
-    // Princess in tower (pillar)
+    // Princess in tower
     const tower = (seg.groups || []).find(g => g.meta?.type === 'pillar');
     if (tower) {
       const sx2 = st.w / seg.width, sy2 = st.h / seg.height;
@@ -530,10 +594,7 @@ export default function Index() {
 
         {showLibraryPanel ? (
           <View style={styles.panelBox}>
-            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-              <Text style={styles.panelTitle}>Character Library</Text>
-              <TouchableOpacity style={styles.button} onPress={seedLibrary}><Text style={styles.buttonText}>Seed</Text></TouchableOpacity>
-            </View>
+            <Text style={styles.panelTitle}>Character Library</Text>
             <ScrollView horizontal showsHorizontalScrollIndicator={false}>
               {library.map(cfg => (
                 <View key={cfg.id} style={[styles.card, { alignItems: 'center' }]}>
@@ -555,12 +616,10 @@ export default function Index() {
             </View>
           )}
 
-          {/* 3D Overlay */}
           {show3D && segments ? (
             <Cloud3DOverlay visible={true} segments={segments} stage={stage} />
           ) : null}
 
-          {/* Stage overlay container (2D) */}
           <View style={{ position: 'absolute', left: stage.x, top: stage.y, width: stage.w, height: stage.h }} pointerEvents="none">
             {characters.filter(c => c.layer === "behind").map((c) => (<CharacterSprite key={c.id} c={c} bounds={{ w: stage.w, h: stage.h }} cfg={cfgFor(c)} />))}
 
