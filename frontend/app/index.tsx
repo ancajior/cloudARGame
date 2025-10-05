@@ -3,7 +3,7 @@ import { ActivityIndicator, Alert, Dimensions, Platform, SafeAreaView, StyleShee
 import * as ImagePicker from "expo-image-picker";
 import { manipulateAsync, SaveFormat } from "expo-image-manipulator";
 import Svg, { Path, Circle, G } from "react-native-svg";
-import Animated, { useAnimatedStyle, useSharedValue, withRepeat, withTiming, Easing, cancelAnimation, runOnJS } from "react-native-reanimated";
+import Animated, { useAnimatedStyle, useSharedValue, withRepeat, withTiming, Easing, cancelAnimation } from "react-native-reanimated";
 
 const EXPO_PUBLIC_BACKEND_URL = process.env.EXPO_PUBLIC_BACKEND_URL;
 
@@ -20,11 +20,10 @@ interface Character {
   startY: number;
   layer: "behind" | "front";
   name?: string;
-  // Interaction hints
-  attractor?: { x: number; y: number } | null; // courageous seeks
-  avoid?: { x: number; y: number } | null; // shy avoids
-  hopA?: { x: number; y: number } | null; // adventurous path A
-  hopB?: { x: number; y: number } | null; // adventurous path B
+  attractor?: { x: number; y: number } | null;
+  avoid?: { x: number; y: number } | null;
+  hopA?: { x: number; y: number } | null;
+  hopB?: { x: number; y: number } | null;
 }
 
 interface CharacterTemplate { id: string; name: string; kind: Personality; color: string; size?: number }
@@ -55,57 +54,43 @@ const MAGICAL_TEMPLATES: CharacterTemplate[] = [
 function pick<T>(arr: T[], fallback: T): T { return arr.length ? arr[Math.floor(Math.random() * arr.length)] : fallback }
 function centerOfBox(b: number[]) { const [x, y, w, h] = b; return { x: x + w / 2, y: y + h / 2 } }
 function topOfBox(b: number[]) { const [x, y, w] = b; return { x: x + w / 2, y: y } }
-
 const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
 
+// Sprite
 const CharacterSprite: React.FC<{ c: Character; bounds: { w: number; h: number } }>
 = ({ c, bounds }) => {
   const x = useSharedValue(c.startX); const y = useSharedValue(c.startY); const scale = useSharedValue(1);
-
   useEffect(() => () => { cancelAnimation(x); cancelAnimation(y); cancelAnimation(scale); }, []);
-
   useEffect(() => {
     const m = 12; const maxX = Math.max(m, bounds.w - c.size - m); const maxY = Math.max(m, bounds.h - c.size - m);
-
     if (c.kind === "shy") {
-      // Drift gently, prefer moving away from the avoid point if present
       let tx = clamp(c.startX + 8, m, maxX), ty = clamp(c.startY + 6, m, maxY);
       if (c.avoid) {
-        const dx = c.startX - c.avoid.x; const dy = c.startY - c.avoid.y;
-        const len = Math.max(1, Math.hypot(dx, dy));
-        tx = clamp(c.startX + (dx / len) * 24, m, maxX);
-        ty = clamp(c.startY + (dy / len) * 18, m, maxY);
+        const dx = c.startX - c.avoid.x; const dy = c.startY - c.avoid.y; const len = Math.max(1, Math.hypot(dx, dy));
+        tx = clamp(c.startX + (dx / len) * 24, m, maxX); ty = clamp(c.startY + (dy / len) * 18, m, maxY);
       }
       x.value = withRepeat(withTiming(tx, { duration: 2400, easing: Easing.inOut(Easing.quad) }), -1, true);
       y.value = withRepeat(withTiming(ty, { duration: 2800, easing: Easing.inOut(Easing.quad) }), -1, true);
     } else if (c.kind === "ferocious") {
-      // Horizontal patrol + pulse
       x.value = withRepeat(withTiming(maxX, { duration: 2600, easing: Easing.inOut(Easing.cubic) }), -1, true);
       y.value = withRepeat(withTiming(clamp(c.startY + 10, m, maxY), { duration: 2200, easing: Easing.inOut(Easing.quad) }), -1, true);
       scale.value = withRepeat(withTiming(1.15, { duration: 900, easing: Easing.inOut(Easing.quad) }), -1, true);
     } else if (c.kind === "adventurous") {
-      // Hop between two cloud tops
       const A = c.hopA || { x: clamp(c.startX + 40, m, maxX), y: clamp(c.startY - 60, m, maxY) };
       const B = c.hopB || { x: clamp(c.startX + 120, m, maxX), y: clamp(c.startY - 60, m, maxY) };
       x.value = withRepeat(withTiming(B.x, { duration: 1800, easing: Easing.inOut(Easing.quad) }), -1, true);
-      // Simulate jump up and down around the path
       const jumpTop = clamp(Math.min(A.y, B.y) - 20, m, maxY);
       y.value = withRepeat(withTiming(jumpTop, { duration: 800, easing: Easing.out(Easing.cubic) }), -1, true);
       scale.value = withRepeat(withTiming(1.1, { duration: 800, easing: Easing.inOut(Easing.quad) }), -1, true);
     } else if (c.kind === "courageous") {
-      // Move around the attractor (e.g., a ferocious character)
       const target = c.attractor || { x: clamp(c.startX + 20, m, maxX), y: clamp(c.startY + 10, m, maxY) };
-      const left = clamp(target.x - 20, m, maxX);
       const right = clamp(target.x + 20, m, maxX);
       x.value = withRepeat(withTiming(right, { duration: 650, easing: Easing.inOut(Easing.quad) }), -1, true);
       y.value = withRepeat(withTiming(clamp(target.y + 6, m, maxY), { duration: 700, easing: Easing.inOut(Easing.quad) }), -1, true);
-      // Clash pulse
       scale.value = withRepeat(withTiming(1.2, { duration: 650, easing: Easing.inOut(Easing.back(1.2)) }), -1, true);
     }
   }, [bounds.w, bounds.h, c.attractor, c.avoid, c.hopA, c.hopB]);
-
   const style = useAnimatedStyle(() => ({ transform: [{ translateX: x.value }, { translateY: y.value }, { scale: scale.value }] }));
-
   return (
     <Animated.View style={[styles.character, { width: c.size, height: c.size }, style]}>
       <Svg width={c.size} height={c.size}>
@@ -195,31 +180,45 @@ export default function Index() {
     } catch (e: any) { setError(e?.message || "Segmentation error") } finally { setLoading(false) }
   }, [imageBase64, EXPO_PUBLIC_BACKEND_URL, desiredCounts, selectedTemplateIds, renderSize.w, renderSize.h]);
 
+  // New: size calculation based on cloud box
+  const sizeFromBox = useCallback((kind: Personality, box: number[] | null) => {
+    const minPx = 16; const maxPx = Math.max(40, Math.floor(renderSize.w * 0.14));
+    const ratioMap: Record<Personality, number> = { shy: 0.08, adventurous: 0.1, courageous: 0.1, ferocious: 0.12 };
+    const ratio = ratioMap[kind];
+    if (!box) return clamp(Math.floor((renderSize.w * ratio) * 0.6), minPx, maxPx);
+    const w = Math.max(1, box[2]); const h = Math.max(1, box[3]);
+    const base = Math.min(w, h) * ratio;
+    return clamp(Math.floor(base), minPx, maxPx);
+  }, [renderSize.w]);
+
   function spawnCharacters(seg: SegmentResponse, counts: Record<Personality, number>, templateIds: string[]) {
     const sx = (renderSize.w / seg.width) || 1; const sy = (renderSize.h / seg.height) || 1;
     const scaledBoxes = (seg.boxes || []).map(b => [b[0] * sx, b[1] * sy, b[2] * sx, b[3] * sy]);
-    const topBox = scaledBoxes.length ? scaledBoxes.reduce((a, b) => (a[1] < b[1] ? a : b)) : [renderSize.w * 0.25, 40, 80, 40];
-    const secondTop = scaledBoxes.length > 1 ? scaledBoxes.sort((a, b) => a[1] - b[1])[1] : topBox;
+    const sortedByTop = [...scaledBoxes].sort((a, b) => a[1] - b[1]);
+    const topBox = sortedByTop[0] || [renderSize.w * 0.25, 40, 80, 40];
+    const secondTop = sortedByTop[1] || topBox;
     const randomBox = () => pick(scaledBoxes, topBox);
 
     const ferociousSpawns: { x: number; y: number }[] = [];
 
     const makeBase = (kind: Personality, idx: number): Character => {
       const colorMap: Record<Personality, string> = { shy: "#A0AEC0", adventurous: "#4ADE80", courageous: "#60A5FA", ferocious: "#F87171" };
-      const sizeMap: Record<Personality, number> = { shy: 22, adventurous: 24, courageous: 24, ferocious: 26 };
+      let boxForKind: number[] | null = null;
       let spawn = { x: renderSize.w * 0.3, y: renderSize.h * 0.3 };
-      if (kind === "shy") spawn = centerOfBox(randomBox());
-      else if (kind === "adventurous") spawn = topOfBox(topBox);
-      else if (kind === "ferocious") spawn = topOfBox(pick(scaledBoxes, topBox));
-      else if (kind === "courageous") { const f = pick(scaledBoxes, topBox); spawn = { x: f[0] + f[2] * 0.6, y: f[1] + 10 } }
+      if (kind === "shy") { boxForKind = randomBox(); spawn = centerOfBox(boxForKind) }
+      else if (kind === "adventurous") { boxForKind = topBox; spawn = topOfBox(topBox) }
+      else if (kind === "ferocious") { boxForKind = pick(scaledBoxes, topBox); spawn = topOfBox(boxForKind) }
+      else if (kind === "courageous") { boxForKind = pick(scaledBoxes, topBox); const f = boxForKind; spawn = { x: f[0] + f[2] * 0.6, y: f[1] + 10 } }
+
+      const size = sizeFromBox(kind, boxForKind);
 
       const c: Character = {
         id: `${kind}-${Date.now()}-${idx}`,
         kind,
         color: colorMap[kind],
-        size: sizeMap[kind],
-        startX: Math.max(12, spawn.x - sizeMap[kind] / 2),
-        startY: Math.max(12, spawn.y - sizeMap[kind] / 2),
+        size,
+        startX: clamp(spawn.x - size / 2, 12, renderSize.w - size - 12),
+        startY: clamp(spawn.y - size / 2, 12, renderSize.h - size - 12),
         layer: kind === "shy" ? "behind" : "front",
         attractor: null,
         avoid: null,
@@ -227,38 +226,24 @@ export default function Index() {
         hopB: null,
       };
 
-      if (kind === "adventurous") {
-        c.hopA = topOfBox(topBox);
-        c.hopB = topOfBox(secondTop);
-      }
-      if (kind === "ferocious") {
-        ferociousSpawns.push({ x: c.startX, y: c.startY });
-      }
+      if (kind === "adventurous") { c.hopA = topOfBox(topBox); c.hopB = topOfBox(secondTop) }
+      if (kind === "ferocious") { ferociousSpawns.push({ x: c.startX, y: c.startY }) }
       return c;
     };
 
-    // Spawn personality counts first (to collect ferocious positions)
+    // Spawn personality counts
     const list: Character[] = [];
     (Object.keys(counts) as Personality[]).forEach((k) => { for (let i = 0; i < counts[k]; i += 1) list.push(makeBase(k, i)) });
 
-    // Magical selections
+    // Magical selections (dynamic sizes too)
     const selected = MAGICAL_TEMPLATES.filter(t => templateIds.includes(t.id));
-    selected.forEach((t, i) => {
-      const base = makeBase(t.kind, i + 1000);
-      list.push({ ...base, color: t.color, size: t.size ?? base.size, name: t.name, id: `${t.id}-${Date.now()}` });
-    });
+    selected.forEach((t, i) => { const base = makeBase(t.kind, i + 1000); list.push({ ...base, color: t.color, name: t.name, id: `${t.id}-${Date.now()}` }) });
 
-    // Wire interactions now that we know ferocious locations
+    // Wire interactions relative to ferocious
     const primaryFoe = ferociousSpawns[0] || null;
-    const shyAvoid = primaryFoe;
-
     list.forEach((c) => {
-      if (c.kind === "courageous" && primaryFoe) {
-        c.attractor = { x: primaryFoe.x, y: primaryFoe.y };
-      }
-      if (c.kind === "shy" && shyAvoid) {
-        c.avoid = { x: shyAvoid.x, y: shyAvoid.y };
-      }
+      if (c.kind === "courageous" && primaryFoe) c.attractor = { x: primaryFoe.x, y: primaryFoe.y };
+      if (c.kind === "shy" && primaryFoe) c.avoid = { x: primaryFoe.x, y: primaryFoe.y };
     });
 
     setCharacters(list);
@@ -275,13 +260,7 @@ export default function Index() {
         body: JSON.stringify({
           image_base64: imageBase64,
           polygons: segments.polygons,
-          meta: {
-            imageWidth: segments.width,
-            imageHeight: segments.height,
-            desiredCounts,
-            selectedTemplateIds,
-            savedAt: Date.now(),
-          },
+          meta: { imageWidth: segments.width, imageHeight: segments.height, desiredCounts, selectedTemplateIds, savedAt: Date.now() },
         }),
       });
       if (!res.ok) throw new Error(`Save failed: ${res.status}`);
@@ -295,16 +274,12 @@ export default function Index() {
       if (!r.ok) throw new Error(`Load failed: ${r.status}`);
       const arr = await r.json();
       if (!arr.length) { Alert.alert("No sessions", "Save one first."); return }
-      const doc = arr[0];
-      const meta = doc.meta || {};
+      const doc = arr[0]; const meta = doc.meta || {};
       const w = meta.imageWidth || 800, h = meta.imageHeight || 1280;
       const seg: SegmentResponse = { width: w, height: h, polygons: doc.polygons || [], boxes: [] };
       setSegments(seg);
-      setDesiredCounts(meta.desiredCounts || desiredCounts);
-      setSelectedTemplateIds(meta.selectedTemplateIds || []);
-      const dataUri = `data:image/jpeg;base64,${doc.image_base64}`;
-      setImageBase64(doc.image_base64);
-      setImageUri(dataUri);
+      setDesiredCounts(meta.desiredCounts || desiredCounts); setSelectedTemplateIds(meta.selectedTemplateIds || []);
+      const dataUri = `data:image/jpeg;base64,${doc.image_base64}`; setImageBase64(doc.image_base64); setImageUri(dataUri);
       spawnCharacters(seg, meta.desiredCounts || desiredCounts, meta.selectedTemplateIds || []);
       Alert.alert("Loaded", "Restored last saved playground.");
     } catch (e: any) { Alert.alert("Load error", e?.message || "Failed to load.") }
@@ -329,8 +304,7 @@ export default function Index() {
             <Text style={styles.buttonText}>Save</Text>
           </TouchableOpacity>
           <TouchableOpacity style={styles.button} onPress={loadLast}>
-            <Text style={styles.buttonText}>Load Last</Text>
-          </TouchableOpacity>
+            <Text style={styles.buttonText}>Load Last</Text></TouchableOpacity>
         </View>
 
         {showPicker ? (
@@ -354,7 +328,7 @@ export default function Index() {
               {MAGICAL_TEMPLATES.map(t => {
                 const active = selectedTemplateIds.includes(t.id);
                 return (
-                  <TouchableOpacity key={t.id} onPress={() => toggleTemplate(t.id)} style={[styles.card, active ? styles.cardActive : null]}> 
+                  <TouchableOpacity key={t.id} onPress={() => setSelectedTemplateIds(prev => prev.includes(t.id) ? prev.filter(x => x !== t.id) : [...prev, t.id])} style={[styles.card, active ? styles.cardActive : null]}> 
                     <View style={[styles.colorDot, { backgroundColor: t.color }]} />
                     <Text style={styles.cardText}>{t.name}</Text>
                     <Text style={styles.cardSub}>{t.kind}</Text>
@@ -363,13 +337,7 @@ export default function Index() {
               })}
             </ScrollView>
 
-            <TouchableOpacity
-              style={[styles.button, { alignSelf: "flex-end" }]}
-              onPress={() => {
-                if (!segments) { Alert.alert("Detect first", "Run Detect Clouds before spawning."); return }
-                spawnCharacters(segments, desiredCounts, selectedTemplateIds);
-              }}
-            >
+            <TouchableOpacity style={[styles.button, { alignSelf: "flex-end" }]} onPress={() => { if (!segments) { Alert.alert("Detect first", "Run Detect Clouds before spawning."); return } spawnCharacters(segments, desiredCounts, selectedTemplateIds) }}>
               <Text style={styles.buttonText}>Apply & Spawn</Text>
             </TouchableOpacity>
           </View>
@@ -377,26 +345,13 @@ export default function Index() {
 
         {error ? <Text style={styles.error}>{error}</Text> : null}
 
-        <View
-          style={[styles.preview, { width: renderSize.w, height: renderSize.h }]}
-          onLayout={(e) => {
-            const w = e.nativeEvent.layout.width; const h = Math.round(w * 1.6); setRenderSize({ w, h });
-          }}
-        >
-          {imageUri ? (
-            <RNImage source={{ uri: imageUri }} style={StyleSheet.absoluteFillObject as any} resizeMode="cover" />
-          ) : (
-            <View style={[StyleSheet.absoluteFill, styles.placeholder]}>
-              <Text style={styles.placeholderText}>Capture a portrait sky photo to begin</Text>
-            </View>
+        <View style={[styles.preview, { width: renderSize.w, height: renderSize.h }]} onLayout={(e) => { const w = e.nativeEvent.layout.width; const h = Math.round(w * 1.6); setRenderSize({ w, h }) }}>
+          {imageUri ? (<RNImage source={{ uri: imageUri }} style={StyleSheet.absoluteFillObject as any} resizeMode="cover" />) : (
+            <View style={[StyleSheet.absoluteFill, styles.placeholder]}><Text style={styles.placeholderText}>Capture a portrait sky photo to begin</Text></View>
           )}
 
-          {/* Behind layer (shy) */}
-          {characters.filter(c => c.layer === "behind").map((c) => (
-            <CharacterSprite key={c.id} c={c} bounds={renderSize} />
-          ))}
+          {characters.filter(c => c.layer === "behind").map((c) => (<CharacterSprite key={c.id} c={c} bounds={renderSize} />))}
 
-          {/* Cloud outlines */}
           {segments ? (
             <Svg width={renderSize.w} height={renderSize.h} viewBox={`0 0 ${renderSize.w} ${renderSize.h}`}>
               {segments.polygons.map((poly, idx) => {
@@ -406,15 +361,12 @@ export default function Index() {
             </Svg>
           ) : null}
 
-          {/* Front layer */}
-          {characters.filter(c => c.layer === "front").map((c) => (
-            <CharacterSprite key={c.id} c={c} bounds={renderSize} />
-          ))}
+          {characters.filter(c => c.layer === "front").map((c) => (<CharacterSprite key={c.id} c={c} bounds={renderSize} />))}
 
           {loading ? (<View style={styles.loadingOverlay}><ActivityIndicator size="large" color="#fff" /></View>) : null}
         </View>
 
-        <Text style={styles.help}>Choose characters, spawn them, and watch interactions: shy avoids ferocious, courageous confronts, adventurous hops between clouds. Save/Load sessions anytime.</Text>
+        <Text style={styles.help}>Character sizes now scale relative to cloud sizes for a more natural feel. Save/Load supported.</Text>
       </View>
     </SafeAreaView>
   );
