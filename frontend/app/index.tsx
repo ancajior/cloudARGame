@@ -112,7 +112,7 @@ export default function Index() {
     } catch (e: any) { setError(e?.message || "Failed to take photo") }
   }, [ensurePortrait, canvas, computeStage]);
 
-  const segment = useCallback(async () => {
+  const segment = useCallback(async (opts?: { keepCloudPanelOpen?: boolean }) => {
     if (!imageBase64) return; if (!EXPO_PUBLIC_BACKEND_URL) { setError("Backend URL missing"); return }
     setLoading(true); setError(null);
     try {
