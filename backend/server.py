@@ -158,7 +158,7 @@ def _segment_clouds(img_bgr, min_area: int = 1200, sensitivity: str = "normal"):
         if area < max(30, min_area):
             continue
         peri = cv2.arcLength(cnt, True)
-        epsilon = 0.01 * peri
+        epsilon = 0.008 * peri  # slightly tighter approximation for better edges
         approx = cv2.approxPolyDP(cnt, epsilon, True)
         pts = [[int(p[0][0]), int(p[0][1])] for p in approx]
         x, y, bw, bh = cv2.boundingRect(cnt)
@@ -239,9 +239,6 @@ def _shape_metrics(hull_pts: List[List[int]], members_idx: List[int], boxes: Lis
 # ------------------ REAL OBJECT TEMPLATE MATCHING ------------------
 
 def _template_library() -> Dict[str, np.ndarray]:
-    """Library of 2D silhouettes in [0,1]^2 as closed polygons.
-    Expanded with common household and tool shapes for better matching.
-    """
     def rect(rx=0.2, ry=0.2, rw=0.6, rh=0.6):
         x, y, w, h = rx, ry, rw, rh
         return np.array([[x,y],[x+w,y],[x+w,y+h],[x,y+h]], dtype=np.float32)
@@ -269,41 +266,17 @@ def _template_library() -> Dict[str, np.ndarray]:
         return np.array([[0.4,0.2],[0.6,0.2],[0.6,0.4],[0.8,0.4],[0.8,0.6],[0.6,0.6],[0.6,0.8],[0.4,0.8],[0.4,0.6],[0.2,0.6],[0.2,0.4],[0.4,0.4]], dtype=np.float32)
 
     templates = {
-        # kitchen & tools
-        "pot": u_shape(),
-        "pan": rect(0.25,0.45,0.5,0.25),
-        "bottle": rect(0.45,0.2,0.1,0.6),
-        "cup": rect(0.35,0.45,0.3,0.25),
-        "kettle": rect(0.35,0.35,0.3,0.35),
-        "spoon": rect(0.47,0.2,0.06,0.6),
-        "fork": rect(0.46,0.2,0.08,0.6),
-        "knife": rect(0.46,0.2,0.08,0.6),
-        "ladle": rect(0.45,0.15,0.1,0.7),
-        "spatula": rect(0.43,0.2,0.14,0.6),
-        "tongs": rect(0.42,0.2,0.16,0.6),
-        "hammer": t_shape(),
-        "wrench": l_shape(),
-        "scissors": rect(0.4,0.25,0.2,0.5),
-        # apparel & accessories
-        "umbrella": triangle(),
-        "hat": triangle(),
-        "boot": l_shape(),
-        # transport & animals
-        "fish": circle(0.45,0.5,0.25,20),
-        "bird": triangle(),
-        "plane": arrow(),
-        "car": rect(0.25,0.45,0.5,0.22),
-        # buildings & symbols
+        "pot": u_shape(), "pan": rect(0.25,0.45,0.5,0.25), "bottle": rect(0.45,0.2,0.1,0.6),
+        "cup": rect(0.35,0.45,0.3,0.25), "kettle": rect(0.35,0.35,0.3,0.35),
+        "spoon": rect(0.47,0.2,0.06,0.6), "fork": rect(0.46,0.2,0.08,0.6), "knife": rect(0.46,0.2,0.08,0.6),
+        "ladle": rect(0.45,0.15,0.1,0.7), "spatula": rect(0.43,0.2,0.14,0.6), "tongs": rect(0.42,0.2,0.16,0.6),
+        "hammer": t_shape(), "wrench": l_shape(), "scissors": rect(0.4,0.25,0.2,0.5),
+        "umbrella": triangle(), "hat": triangle(), "boot": l_shape(),
+        "fish": circle(0.45,0.5,0.25,20), "bird": triangle(), "plane": arrow(), "car": rect(0.25,0.45,0.5,0.22),
         "house": np.array([[0.2,0.5],[0.5,0.2],[0.8,0.5],[0.8,0.85],[0.2,0.85]], dtype=np.float32),
-        "tree": triangle(),
-        "heart": np.array([[0.5,0.25],[0.65,0.38],[0.75,0.5],[0.5,0.85],[0.25,0.5],[0.35,0.38]], dtype=np.float32),
-        "star": hexagon(),
-        "ring": circle(0.5,0.5,0.45,36),
-        "crescent": crescent(28),
-        "arrow": arrow(),
-        "cross": cross(),
-        "circle": circle(),
-        "rect": rect(),
+        "tree": triangle(), "heart": np.array([[0.5,0.25],[0.65,0.38],[0.75,0.5],[0.5,0.85],[0.25,0.5],[0.35,0.38]], dtype=np.float32),
+        "star": hexagon(), "ring": circle(0.5,0.5,0.45,36), "crescent": crescent(28), "arrow": arrow(), "cross": cross(),
+        "circle": circle(), "rect": rect(),
     }
     return templates
 
@@ -313,7 +286,7 @@ def _contour_from_points(pts: np.ndarray) -> np.ndarray:
     return pts
 
 
-def _match_real_object(hull_pts: List[List[int]], angle_deg: float, bbox: List[int]) -> Dict[str, Any]:
+def _match_real_object(hull_pts: List[List[int]], angle_deg: float, bbox: List[int], group_mask: Optional[np.ndarray] = None) -> Dict[str, Any]:
     templates = _template_library()
     gx, gy, gw, gh = bbox
 
@@ -338,24 +311,58 @@ def _match_real_object(hull_pts: List[List[int]], angle_deg: float, bbox: List[i
         if score < best_score:
             best_score = float(score)
             best_label = label
-            best_trace = scaled.astype(int).tolist()
+            best_trace = scaled
 
     accepted = best_score < 0.6
+
+    # Edge-aware snapping using group mask density (if provided)
+    if accepted and group_mask is not None and best_trace is not None:
+        # Build edges map (Canny) on the group mask region
+        edges = cv2.Canny(group_mask, 50, 150)
+        snapped = []
+        h, w = edges.shape[:2]
+        r = 8  # search radius
+        for (px, py) in best_trace.astype(int):
+            x0, y0 = int(px), int(py)
+            x1, y1 = max(0, x0 - r), max(0, y0 - r)
+            x2, y2 = min(w - 1, x0 + r), min(h - 1, y0 + r)
+            roi = edges[y1:y2+1, x1:x2+1]
+            if roi.size == 0:
+                snapped.append([int(px), int(py)])
+                continue
+            ys, xs = np.where(roi > 0)
+            if len(xs) == 0:
+                snapped.append([int(px), int(py)])
+                continue
+            # nearest edge pixel
+            xs_world = xs + x1
+            ys_world = ys + y1
+            d2 = (xs_world - x0) ** 2 + (ys_world - y0) ** 2
+            k = int(np.argmin(d2))
+            snapped.append([int(xs_world[k]), int(ys_world[k])])
+        best_trace = np.array(snapped, dtype=int)
+
     return {
         "object_label": best_label if accepted else None,
         "match_score": best_score,
-        "trace_points": best_trace if accepted else None,
+        "trace_points": best_trace.astype(int).tolist() if (accepted and best_trace is not None) else None,
     }
 
 
 # ------------------ CLASSIFICATION ------------------
 
-def _classify_group(img_w: int, img_h: int, hull_pts: List[List[int]], members_idx: List[int], boxes: List[List[int]], areas: List[float], aspects: List[float], perimeters: List[float]) -> Dict[str, Any]:
+def _classify_group(img_w: int, img_h: int, hull_pts: List[List[int]], members_idx: List[int], boxes: List[List[int]], areas: List[float], aspects: List[float], perimeters: List[float], all_polygons: List[Dict[str, Any]]) -> Dict[str, Any]:
     m = _shape_metrics(hull_pts, members_idx, boxes, areas, perimeters)
     gx, gy, gw, gh = m["bbox"]
     aspect = (gw / max(1.0, float(gh))) if gh > 0 else 999.0
     angle_abs = abs(m["angle"])  # 0 ~ horizontal
     members = [boxes[i] for i in members_idx]
+
+    # Build density mask for this group using union of member polygons
+    mask = np.zeros((img_h, img_w), dtype=np.uint8)
+    for k in members_idx:
+        pts = np.array(all_polygons[k]["points"], dtype=np.int32)
+        cv2.fillPoly(mask, [pts], 255)
 
     if len(members) >= 3:
         xs = [b[0] + b[2] / 2.0 for b in members]
@@ -365,7 +372,7 @@ def _classify_group(img_w: int, img_h: int, hull_pts: List[List[int]], members_i
         if aspect < 0.8 and y_span > 0.6 and x_var < 0.15:
             rail = {"p1": [gx + gw * 0.5, gy + gh - 4], "p2": [gx + gw * 0.5, gy + 4]}
             meta = {"type": "ladder", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": rail}
-            guess = _match_real_object(hull_pts, m["angle"], [gx, gy, gw, gh])
+            guess = _match_real_object(hull_pts, m["angle"], [gx, gy, gw, gh], group_mask=mask)
             meta.update(guess)
             return meta
 
@@ -400,7 +407,7 @@ def _classify_group(img_w: int, img_h: int, hull_pts: List[List[int]], members_i
     else:
         meta = {"type": "blob", "angle": m["angle"], "aspect": aspect, "center": [gx + gw / 2.0, gy + gh / 2.0], "rail": None}
 
-    guess = _match_real_object(hull_pts, m["angle"], [gx, gy, gw, gh])
+    guess = _match_real_object(hull_pts, m["angle"], [gx, gy, gw, gh], group_mask=mask)
     meta.update(guess)
     return meta
 
@@ -493,7 +500,7 @@ def _group_clouds_dbscan_with_meta(img_w: int, img_h: int, centers, areas, aspec
             hull = cv2.convexHull(cnt)
             hull_pts = [[int(pt[0][0]), int(pt[0][1])] for pt in hull]
 
-        meta = _classify_group(img_w, img_h, hull_pts, idxs, boxes, areas, aspects, perimeters)
+        meta = _classify_group(img_w, img_h, hull_pts, idxs, boxes, areas, aspects, perimeters, polygons)
 
         gx = int(np.min([p[0] for p in hull_pts])); gy = int(np.min([p[1] for p in hull_pts]))
         gw = int(np.max([p[0] for p in hull_pts]) - gx); gh = int(np.max([p[1] for p in hull_pts]) - gy)

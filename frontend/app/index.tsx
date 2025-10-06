@@ -26,8 +26,7 @@ function centerOfBox(b: number[]) { const [x, y, w, h] = b; return { x: x + w / 
 function topOfBox(b: number[]) { const [x, y, w] = b; return { x: x + w / 2, y: y } }
 const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
 
-// Existing code omitted for brevity in this snippet (3D overlay, sprites, etc.)
-// ... keep current implementations ...
+// ... existing code (3D overlay, sprites) remains ...
 
 export default function Index() {
   const win = Dimensions.get("window");
@@ -46,8 +45,6 @@ export default function Index() {
   const [showLibraryPanel, setShowLibraryPanel] = useState(false);
   const [showOutlines, setShowOutlines] = useState(true);
   const [show3D, setShow3D] = useState(true);
-
-  // New UI controls
   const [showObjectTraces, setShowObjectTraces] = useState(true);
   const [showObjectLabels, setShowObjectLabels] = useState(true);
   const [sensitivity, setSensitivity] = useState<'tiny'|'normal'|'aggressive'>('normal');
@@ -120,12 +117,17 @@ export default function Index() {
       if (!res.ok) { const txt = await res.text(); throw new Error(`Segmentation failed: ${res.status} ${txt}`) }
       const json: SegmentResponse = await res.json(); setSegments(json);
       const st = computeStage(canvas.w, canvas.h, json.width, json.height); setStage(st);
-      setShowCloudPanel(false); setShowCharPanel(false); setShowLibraryPanel(false);
-      // spawnCharacters(json, desiredCounts, selectedTemplateIds, st); // keep as before if needed
+      if (!opts?.keepCloudPanelOpen) { setShowCloudPanel(false); setShowCharPanel(false); setShowLibraryPanel(false); }
     } catch (e: any) { setError(e?.message || "Segmentation error") } finally { setLoading(false) }
   }, [imageBase64, EXPO_PUBLIC_BACKEND_URL, canvas, computeStage, sensitivity]);
 
-  // UI rendering helpers
+  // Re-segment when sensitivity changes while Clouds panel is open
+  useEffect(() => {
+    if (imageBase64) {
+      segment({ keepCloudPanelOpen: true });
+    }
+  }, [sensitivity]);
+
   const renderGroupOutlines = () => {
     if (!segments) return null;
     const hasGroups = segments.groups && segments.groups.length > 0;
@@ -144,10 +146,10 @@ export default function Index() {
                 {showOutlines ? <Path d={d} stroke={g.color} strokeWidth={3} fill={g.color + '22'} /> : null}
                 {rail ? (<Path d={`M ${rail.p1[0]} ${rail.p1[1]} L ${rail.p2[0]} ${rail.p2[1]}`} stroke={g.color} strokeDasharray="6 4" strokeWidth={3} />) : null}
                 {showObjectTraces && trace ? (
-                  <Path d={`M ${trace.map((p)=>`${p[0]} ${p[1]}`).join(' L ') } Z`} stroke="#FFFFFF" strokeDasharray="4 3" strokeOpacity={0.9} strokeWidth={2} fill="none" />
+                  <Path d={`M ${trace.map((p)=>`${p[0]} ${p[1]}`).join(' L ') } Z`} stroke="#FFFFFF" strokeDasharray="4 3" strokeOpacity={0.95} strokeWidth={2.5} fill="none" />
                 ) : null}
                 {showObjectLabels && obj ? (
-                  <SvgText x={(g.meta?.center?.[0] || 0) + 6} y={(g.meta?.center?.[1] || 0) + 6} fill="#FFFFFF" fontSize={10}>
+                  <SvgText x={(g.meta?.center?.[0] || 0) + 6} y={(g.meta?.center?.[1] || 0) + 6} fill="#FFFFFF" fontSize={14} fontWeight="700">
                     {obj}
                   </SvgText>
                 ) : null}
@@ -170,7 +172,7 @@ export default function Index() {
         <View style={styles.row}>
           <TouchableOpacity style={styles.button} onPress={takePhoto}><Text style={styles.buttonText}>Take</Text></TouchableOpacity>
           <TouchableOpacity style={styles.button} onPress={pickFromLibrary}><Text style={styles.buttonText}>Pick</Text></TouchableOpacity>
-          <TouchableOpacity style={[styles.button, !imageBase64 ? styles.buttonDisabled : null]} onPress={segment} disabled={!imageBase64 || loading}><Text style={styles.buttonText}>{loading ? "Detecting..." : "Detect"}</Text></TouchableOpacity>
+          <TouchableOpacity style={[styles.button, !imageBase64 ? styles.buttonDisabled : null]} onPress={() => segment()} disabled={!imageBase64 || loading}><Text style={styles.buttonText}>{loading ? "Detecting..." : "Detect"}</Text></TouchableOpacity>
           <TouchableOpacity style={styles.button} onPress={() => { setShowCloudPanel(v => !v); setShowOutlines(true); }}><Text style={styles.buttonText}>Clouds</Text></TouchableOpacity>
         </View>
 
