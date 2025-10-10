@@ -200,7 +200,7 @@ def _segment_clouds(img_bgr, min_area: int = 1200, sensitivity: str = "normal"):
         epsilon = 0.008 * peri
         approx = cv2.approxPolyDP(cnt, epsilon, True)  # Nx1x2
         approx_pts = approx.reshape(-1, 2)
-        target_n = min(500, len(approx_pts) + 50)  # cap for safety
+        target_n = 25  # fixed number of vertices per polygon for closer silhouettes
         dense_pts = _resample_closed_poly(approx_pts, target_n)
 
         x, y, bw, bh = cv2.boundingRect(dense_pts)
